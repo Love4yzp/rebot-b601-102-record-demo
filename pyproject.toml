@@ -1,15 +1,16 @@
 [project]
 name = "rebot-record"
 version = "0.2.0"
-description = "rebot B601-DM master + SO102 slave teleop / record / playback service"
+description = "StarAi Violin / Arm-102 leader + reBot B601-DM follower teleop / record / playback"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "fashionstar-uart-sdk>=1.3.8",
+    "motorbridge-smart-servo>=0.0.4",
     "numpy>=2.0",
     "pyserial>=3.5",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    "lerobot[feetech]>=0.4.4",
 ]
 
 [tool.uv]
