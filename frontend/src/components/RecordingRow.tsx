@@ -6,10 +6,20 @@ import { useToast } from "./Toaster";
 interface Props {
   action: ActionMeta;
   variant?: "quick" | "picker";
-  /** Disable play/loop/delete (e.g., during another playback). */
+  /** Disable play/loop (e.g., slave offline or busy). */
   playDisabled?: boolean;
+  /** Disable destructive actions while playing. */
+  editDisabled?: boolean;
   /** Show the delete button (with two-tap confirm). */
   showDelete?: boolean;
+  /** Multi-select checkbox for sequence queue playback. */
+  selectable?: boolean;
+  selected?: boolean;
+  queueOrder?: number;
+  onToggleSelect?: (id: string) => void;
+  /** Boot auto-play badge/toggle. */
+  isAutoPlay?: boolean;
+  onToggleAutoPlay?: (id: string) => void;
   /** Called after a successful rename or delete so parent can refresh list. */
   onChange?: () => void;
   /** Called after a successful play start (e.g., to close the picker). */
@@ -27,7 +37,14 @@ export function RecordingRow({
   action,
   variant = "quick",
   playDisabled = false,
+  editDisabled = false,
   showDelete = false,
+  selectable = false,
+  selected = false,
+  queueOrder,
+  onToggleSelect,
+  isAutoPlay = false,
+  onToggleAutoPlay,
   onChange,
   onPlayed,
 }: Props) {
@@ -38,7 +55,6 @@ export function RecordingRow({
   const inputRef = useRef<HTMLInputElement>(null);
   const deleteTimerRef = useRef<number | null>(null);
 
-  // Reset local state when the underlying action changes (rename from server, etc).
   useEffect(() => {
     setEditing(false);
     setConfirmDelete(false);
@@ -80,7 +96,7 @@ export function RecordingRow({
     if (playDisabled) return;
     try {
       await api.play(action.id, mode);
-      toast.push("ok", `执行「${action.name}」${mode === "loop" ? "（循环）" : ""}`);
+      toast.push("ok", `平滑启动「${action.name}」${mode === "loop" ? "（循环）" : ""}`);
       onPlayed?.();
     } catch (e) {
       toast.push("err", `执行失败：${e instanceof Error ? e.message : String(e)}`);
@@ -88,7 +104,7 @@ export function RecordingRow({
   }
 
   async function handleDelete() {
-    if (playDisabled) return;
+    if (editDisabled) return;
     if (!confirmDelete) {
       setConfirmDelete(true);
       if (deleteTimerRef.current != null) window.clearTimeout(deleteTimerRef.current);
@@ -110,7 +126,18 @@ export function RecordingRow({
   }
 
   return (
-    <div className={`rec-row rec-row--${variant}`}>
+    <div className={`rec-row rec-row--${variant}${selected ? " is-selected" : ""}`}>
+      {selectable && onToggleSelect && (
+        <button
+          type="button"
+          className={`rec-row__check${selected ? " is-checked" : ""}`}
+          onClick={() => onToggleSelect(action.id)}
+          title={selected ? "从串联队列移除" : "加入串联播放队列"}
+          aria-pressed={selected}
+        >
+          {selected && queueOrder != null ? queueOrder : ""}
+        </button>
+      )}
       <div className="rec-row__main">
         {editing ? (
           <input
@@ -143,15 +170,26 @@ export function RecordingRow({
         )}
         <div className="rec-row__meta">
           {fmtDur(action.duration_s)} · {action.frame_count} 帧
+          {isAutoPlay ? " · 开机自播" : ""}
         </div>
       </div>
       <div className="rec-row__actions">
+        {onToggleAutoPlay && (
+          <button
+            type="button"
+            className={`rec-row__btn rec-row__btn--ghost${isAutoPlay ? " is-autoplay" : ""}`}
+            onClick={() => onToggleAutoPlay(action.id)}
+            title={isAutoPlay ? "取消开机自动循环" : "设为开机自动循环（冷启动生效）"}
+          >
+            {isAutoPlay ? "★ 自播" : "☆"}
+          </button>
+        )}
         {showDelete && (
           <button
             type="button"
             className={`rec-row__btn rec-row__btn--ghost${confirmDelete ? " is-danger" : ""}`}
             onClick={() => void handleDelete()}
-            disabled={playDisabled}
+            disabled={editDisabled}
           >
             {confirmDelete ? "确认删除" : "删除"}
           </button>
@@ -161,6 +199,7 @@ export function RecordingRow({
           className="rec-row__btn rec-row__btn--loop"
           onClick={() => void handlePlay("loop")}
           disabled={playDisabled}
+          title={playDisabled ? "请先连接从臂" : "平滑过渡并循环执行（无需主臂）"}
         >
           循环
         </button>
@@ -169,6 +208,7 @@ export function RecordingRow({
           className="rec-row__btn rec-row__btn--play"
           onClick={() => void handlePlay("once")}
           disabled={playDisabled}
+          title={playDisabled ? "请先连接从臂" : "平滑过渡并执行一次（无需主臂）"}
         >
           执行
         </button>

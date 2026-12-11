@@ -134,7 +134,7 @@ stateDiagram-v2
 
 ## 6. 实施阶段与验收标准
 
-- [ ] **Phase 1 — 驱动与数据工具**：修复 `backend/pipermate.py`，完成 `scripts/import_lerobot_recordings.py` 并在 Mock 模式下校验导入动作的关节范围与连续性。
-- [ ] **Phase 2 — 后端状态机与自动上线**：重构 `backend/models.py`、`backend/config.py`、`backend/controller.py`、`backend/app.py`、`backend/storage.py`，扩展 `REBOT_MOCK` 支持独立开关主/从模拟，补齐核心状态机单测。
-- [ ] **Phase 3 — 前端交互升级**：更新 `types.ts`、`modeStyle.ts`、`api.ts`、`StatusBanner.tsx`、`StageMain.tsx`、`StatusFoot.tsx` 及样式，支持无主臂操作、双臂状态灯、多动作串联与开机自播配置。
+- [x] **Phase 1 — 驱动与数据工具**：修复 `backend/pipermate.py`，完成 `scripts/import_lerobot_recordings.py` 并在 Mock 模式下校验导入动作的关节范围与连续性。
+- [x] **Phase 2 — 后端状态机与自动上线**：重构 `backend/models.py`、`backend/config.py`、`backend/controller.py`、`backend/app.py`、`backend/storage.py`，扩展 `REBOT_MOCK` 支持独立开关主/从模拟，补齐核心状态机单测。
+- [x] **Phase 3 — 前端交互升级**：更新 `types.ts`、`modeStyle.ts`、`api.ts`、`StatusBanner.tsx`、`StageMain.tsx`、`StatusFoot.tsx` 及样式，支持无主臂操作、双臂状态灯、多动作串联与开机自播配置。
 - [ ] **Phase 4 — 部署与实机验收**：更新 `deploy/docker-compose.yml`（默认端口可配置，支持 `:5000`），在真机上完成 6 项验收（仅从臂直跳、双 CH340 准确识别、遥操平滑切入、热拔主臂不断跳舞、一键回零失能、10 秒回滚演练）。

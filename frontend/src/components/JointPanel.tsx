@@ -6,14 +6,15 @@ interface Props {
   mode: ControllerMode;
 }
 
+// Ranges match B601-DM follower radian limits
 const JOINTS: Array<{ key: string; label: string; range: [number, number] }> = [
-  { key: "joint1", label: "J1", range: [-2.6, 2.6] },
-  { key: "joint2", label: "J2", range: [-1.8, 1.8] },
-  { key: "joint3", label: "J3", range: [-2.6, 2.6] },
-  { key: "joint4", label: "J4", range: [-1.8, 1.8] },
-  { key: "joint5", label: "J5", range: [-2.6, 2.6] },
-  { key: "joint6", label: "J6", range: [-1.8, 1.8] },
-  { key: "gripper", label: "GRIP", range: [0, 1] },
+  { key: "joint1", label: "J1", range: [-2.53, 2.53] },
+  { key: "joint2", label: "J2", range: [-2.97, 0.0] },
+  { key: "joint3", label: "J3", range: [-3.49, 0.0] },
+  { key: "joint4", label: "J4", range: [-1.4, 1.57] },
+  { key: "joint5", label: "J5", range: [-1.57, 1.57] },
+  { key: "joint6", label: "J6", range: [-1.57, 1.57] },
+  { key: "gripper", label: "GRIP", range: [-4.71, 0.0] },
 ];
 
 function normalise(v: number, [lo, hi]: [number, number]) {
@@ -27,7 +28,7 @@ export function JointPanel({ joints, mode }: Props) {
 
   return (
     <aside className="joint-panel">
-      <div className="joint-panel__header">Joint Telemetry</div>
+      <div className="joint-panel__header">Joint Telemetry (rad)</div>
       {JOINTS.map((j) => {
         const v = js[j.key];
         const present = typeof v === "number" && isFinite(v);

@@ -1,15 +1,13 @@
 """FastAPI app: REST + WebSocket + static frontend.
 
-Runs the Controller in a dedicated thread; REST handlers acquire the
-Controller lock briefly to issue commands. WS clients receive snapshots
-pushed by the controller via an asyncio.Queue (cross-thread safe).
+Runs the Controller in a dedicated thread; hardware auto-online supervision
+runs in a separate background thread so the HTTP/WS server stays reachable even
+when no USB arms are plugged in.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import signal
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,9 +23,13 @@ from .models import (
     ActionMeta,
     ActionPatch,
     HealthResponse,
+    MockHardwarePatch,
+    PlayQueueRequest,
     PlayRequest,
     RecordStartRequest,
     SafetyRequest,
+    SettingsPatch,
+    SettingsState,
     StateSnapshot,
 )
 from .storage import ActionLibrary
@@ -49,7 +51,6 @@ class SnapshotHub:
         self._loop = loop
 
     def push_from_thread(self, snap: dict) -> None:
-        """Called from the control thread."""
         self._latest = snap
         if self._loop is None:
             return
@@ -60,7 +61,6 @@ class SnapshotHub:
             try:
                 q.put_nowait(snap)
             except asyncio.QueueFull:
-                # Slow client — drop the update rather than block.
                 pass
 
     def subscribe(self) -> asyncio.Queue:
@@ -78,11 +78,11 @@ class SnapshotHub:
 
 
 # ---------------------------------------------------------------------------
-# Lifespan: start controller thread, install SIGTERM handler
+# Lifespan: start controller thread (never kills server when USB is absent)
 # ---------------------------------------------------------------------------
 
-def build_app() -> FastAPI:
-    cfg = Config.from_env()
+def build_app(cfg: Config | None = None) -> FastAPI:
+    cfg = cfg or Config.from_env()
     library = ActionLibrary(cfg.recordings_dir)
     library.migrate_legacy_slots()
     controller = Controller(cfg, library)
@@ -94,22 +94,7 @@ def build_app() -> FastAPI:
         loop = asyncio.get_running_loop()
         hub.attach_loop(loop)
 
-        # Hardware setup happens in the control thread so failures don't
-        # take down the HTTP server immediately — but the thread will exit
-        # on serial errors and the process should exit too.
-        def thread_target():
-            try:
-                controller.setup_hardware()
-                controller.run()
-            except Exception:  # noqa: BLE001
-                log.exception("Control thread crashed")
-            finally:
-                # Make sure the process exits when the control thread dies,
-                # so the container restart policy can recover us.
-                log.info("Control thread done; signaling shutdown")
-                os.kill(os.getpid(), signal.SIGTERM)
-
-        thread = threading.Thread(target=thread_target, daemon=True, name="controller")
+        thread = threading.Thread(target=controller.run, daemon=True, name="controller")
         thread.start()
 
         try:
@@ -118,7 +103,7 @@ def build_app() -> FastAPI:
             controller.request_shutdown()
             thread.join(timeout=5.0)
 
-    app = FastAPI(title="rebot-record", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="rebot-record", version="0.3.0", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -164,12 +149,23 @@ def build_app() -> FastAPI:
             raise HTTPException(status_code=409, detail=str(e))
         return ActionMeta(**action.meta_dict())
 
+    @app.post("/api/actions/play", response_model=StateSnapshot)
+    async def play_queue(req: PlayQueueRequest):
+        for aid in req.action_ids:
+            if not library.exists(aid):
+                raise HTTPException(status_code=404, detail=f"Action not found: {aid}")
+        try:
+            await run_in_threadpool(controller.start_playback_queue, req.action_ids, req.mode)
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return StateSnapshot(**controller.snapshot())
+
     @app.post("/api/actions/{action_id}/play", response_model=StateSnapshot)
     async def play(action_id: str, req: PlayRequest):
         if not library.exists(action_id):
             raise HTTPException(status_code=404, detail="Action not found")
         try:
-            controller.start_playback(action_id, req.mode)
+            await run_in_threadpool(controller.start_playback, action_id, req.mode)
         except ControllerError as e:
             raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**controller.snapshot())
@@ -179,9 +175,28 @@ def build_app() -> FastAPI:
         controller.stop_playback()
         return StateSnapshot(**controller.snapshot())
 
+    @app.post("/api/standby", response_model=StateSnapshot)
+    async def standby():
+        try:
+            controller.enter_standby()
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return StateSnapshot(**controller.snapshot())
+
     @app.post("/api/follow", response_model=StateSnapshot)
-    async def force_follow():
-        controller.force_follow()
+    async def follow():
+        try:
+            await run_in_threadpool(controller.enter_follow)
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return StateSnapshot(**controller.snapshot())
+
+    @app.post("/api/arm/home-disable", response_model=StateSnapshot)
+    async def home_disable():
+        try:
+            controller.home_and_disable()
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**controller.snapshot())
 
     @app.post("/api/pause", response_model=StateSnapshot)
@@ -201,9 +216,41 @@ def build_app() -> FastAPI:
 
     @app.post("/api/recover", response_model=StateSnapshot)
     async def recover():
-        # Serial I/O across 7 motors is ~hundreds of ms; offload from the
-        # event loop so we don't stall WS pushes / other handlers.
-        snap = await run_in_threadpool(controller.recover)
+        try:
+            snap = await run_in_threadpool(controller.recover)
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return StateSnapshot(**snap)
+
+    @app.post("/api/hardware/release", response_model=StateSnapshot)
+    async def hardware_release():
+        snap = await run_in_threadpool(controller.release_hardware)
+        return StateSnapshot(**snap)
+
+    @app.post("/api/hardware/claim", response_model=StateSnapshot)
+    async def hardware_claim():
+        snap = await run_in_threadpool(controller.claim_hardware)
+        return StateSnapshot(**snap)
+
+    @app.get("/api/settings", response_model=SettingsState)
+    async def get_settings():
+        return library.get_settings(default_delay_s=cfg.auto_play_delay_s)
+
+    @app.patch("/api/settings", response_model=SettingsState)
+    async def patch_settings(req: SettingsPatch):
+        return await run_in_threadpool(
+            library.update_settings,
+            req.auto_play_enabled,
+            req.auto_play_action_ids,
+            req.auto_play_delay_s,
+        )
+
+    @app.post("/api/mock/hardware", response_model=StateSnapshot)
+    async def mock_hardware(req: MockHardwarePatch):
+        try:
+            snap = await run_in_threadpool(controller.set_mock_hardware, req.slave, req.master)
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**snap)
 
     @app.get("/api/debug/slave")
@@ -220,7 +267,7 @@ def build_app() -> FastAPI:
                     "measured_pos": _f(getattr(m, "state_q", None)),
                     "measured_tau": _f(getattr(m, "state_tau", None)),
                 })
-            out.append({"motors": motors})
+            out.append({"port": getattr(slave, "port", None), "motors": motors})
         return {
             "commanded": controller.last_output_joint_states,
             "master_last": controller.last_joint_states,
@@ -240,9 +287,8 @@ def build_app() -> FastAPI:
     async def delete_action(action_id: str):
         if not library.exists(action_id):
             raise HTTPException(status_code=404, detail="Action not found")
-        # If this action is currently playing, stop first.
         snap = controller.snapshot()
-        if snap.get("active_action_id") == action_id:
+        if snap.get("active_action_id") == action_id or action_id in (snap.get("active_queue_ids") or []):
             controller.stop_playback()
         await run_in_threadpool(library.delete, action_id)
         return {"ok": True}
@@ -254,8 +300,6 @@ def build_app() -> FastAPI:
     @app.websocket("/ws")
     async def ws(socket: WebSocket):
         await socket.accept()
-        # Send initial snapshot immediately so the client has state without
-        # waiting for the next push tick.
         try:
             await socket.send_json(controller.snapshot())
         except WebSocketDisconnect:
