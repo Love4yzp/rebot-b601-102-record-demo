@@ -64,7 +64,7 @@ stateDiagram-v2
 
 ### 首帧安全与收工卸力
 - **杜绝首帧瞬移**：从臂上线初始化后立即 `refresh_motor_status` 读取 7 轴真实角度 `state_q` 写入 `last_output_joint_states`，保证首次点播动作必走 `transition` 平滑起步。
-- **一键回零失能**：提供 `POST /api/arm/home-disable`，慢速回到全 0° 后读取各轴实际位置，确认在回零容差内才逐轴 `disable()`，留在 `standby`（`slave_torque_enabled=false`）。未确认到位时保持使能并进入 `paused`；下次点播或开遥操时自动重新使能并刷新 `state_q`。
+- **一键回零失能**：提供 `POST /api/arm/home-disable`，慢速回到全 0° 后读取 6 个臂关节实际位置，确认在回零容差（`0.08 rad`）内才逐轴 `disable()`，留在 `standby`（`slave_torque_enabled=false`）；不以夹爪限位偏移阻断整臂卸力。未确认到位时保持使能并进入 `paused`；下次点播或开遥操时自动重新使能并刷新 `state_q`。
 - **急停锁定**：普通播放、遥操、录制、回零及硬件让权命令必须等待主动解除锁定。显式电机复位仍按原复位流程执行。
 
 ---
@@ -84,7 +84,7 @@ stateDiagram-v2
 3. **热插拔分级容错**：
    - 主臂热插：1.5s 内上线点亮遥操/录制按钮，不干扰正在执行的动作。
    - 主臂热拔：`standby`/`playback` 中零中断；`follow`/`record`/`return_to_follow` 中立刻停住并安全退回 `standby`。
-   - 从臂热拔或后台检测到电机反馈丢失：切 `offline` 并清空运行任务；重新插回上电后自动回到 `standby`（不自动恢复被打断的运动）。急停锁定不因断开重连解除。
+   - 从臂热拔或检测到电机反馈丢失（空闲态主动轮询 `refresh_motor_status`，运动态校验 `control_Pos_Vel` 被动回报新鲜度以免阻塞控制周期）：切 `offline` 并清空运行任务；重新插回上电后自动回到 `standby`（不自动恢复被打断的运动）。急停锁定不因断开重连解除。
 4. **可选的「上电自动巡展模式」**：
    - 持久化于 `recordings/settings.json`（可被 `REBOT_AUTO_PLAY_ACTION` 环境变量覆盖，默认关闭）。
    - 仅在服务冷启动后**首次** `offline → standby` 时倒计时（默认 3 秒，可取消）并自动进入 `loop` 播放；急停解除、中途掉线重连或从 `released` 收回时绝不触发。
