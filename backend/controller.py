@@ -47,16 +47,23 @@ log = logging.getLogger(__name__)
 
 ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 ALL_JOINTS = (*ARM_JOINTS, "gripper")
-HOME_POSITION_TOLERANCE_RAD = 0.05
+# 0.08 rad (~4.6°) tolerates minor gravity sag on J2/J3 while proving arm is at home.
+# Gripper (0x07, low-torque force control, -6x ratio) is excluded so a missing or
+# mechanically stopped gripper never blocks arm torque disable.
+HOME_POSITION_TOLERANCE_RAD = 0.08
+_ACTIVE_MOTION_WINDOW_S = 0.25
+_SLAVE_FEEDBACK_TIMEOUT_S = 1.0
 
 
 def _require_home_pose(measured: dict[str, float]) -> None:
-    if any(
-        not math.isfinite(measured.get(joint, math.nan))
+    bad = [
+        f"{joint}={measured.get(joint, math.nan):.3f}"
+        for joint in ARM_JOINTS
+        if not math.isfinite(measured.get(joint, math.nan))
         or abs(measured[joint]) > HOME_POSITION_TOLERANCE_RAD
-        for joint in ALL_JOINTS
-    ):
-        raise RuntimeError("未确认从臂回零到位，保持使能")
+    ]
+    if bad:
+        raise RuntimeError(f"未确认从臂回零到位，保持使能 ({', '.join(bad)})")
 
 # Cooldown before re-probing a CH340 port that did not answer as a FashionStar leader
 _MASTER_PROBE_COOLDOWN_S = 15.0
@@ -173,16 +180,25 @@ def detect_master_port(
 # ---------------------------------------------------------------------------
 
 class SlaveArm:
-    def __init__(self, port: str, baudrate: int = 921600, name: str = "slave_1"):
+    def __init__(
+        self,
+        port: str,
+        baudrate: int = 921600,
+        name: str = "slave_1",
+        gripper_force: int = 350,
+    ):
         self.port = port
         self.baudrate = baudrate
         self.name = name
+        self.gripper_force = max(50, min(5000, int(gripper_force)))
         self._io_lock = threading.RLock()
         self.serial_device: Optional[serial.Serial] = None
         self.motor_control: Optional[MotorControl] = None
         self.motors: list[Motor] = []
         self.torque_enabled: bool = False
         self._closed: bool = False
+        self._last_send_ts: float = 0.0
+        self._last_feedback_ts: list[float] = [0.0] * 7
 
     def setup(self) -> dict[str, float]:
         """Open CAN bridge, verify real motor responses, enable all 7 motors,
@@ -245,14 +261,17 @@ class SlaveArm:
                 f"从臂电机无响应（请检查 24V 供电与 CAN 线）: {', '.join(missing_arm)}"
             )
 
+        now = time.monotonic()
         out: dict[str, float] = {}
         for i in range(6):
             q = self.motors[i].state_q
             if math.isfinite(q):
                 out[f"joint{i + 1}"] = float(q)
+                self._last_feedback_ts[i] = now
         grip_q = self.motors[6].state_q
         if math.isfinite(grip_q):
             out["gripper"] = float(grip_q)
+            self._last_feedback_ts[6] = now
         else:
             log.warning("[%s] gripper (id=0x07) did not respond during refresh; defaulting to 0.0", self.name)
             out["gripper"] = 0.0
@@ -293,12 +312,43 @@ class SlaveArm:
                 return {}
             return self._refresh_and_verify_locked(require_arm_joints=require_arm_joints)
 
+    def check_health(
+        self,
+        active_window_s: float = _ACTIVE_MOTION_WINDOW_S,
+        feedback_timeout_s: float = _SLAVE_FEEDBACK_TIMEOUT_S,
+    ) -> None:
+        """Verify slave motor liveness without stalling active motion.
+
+        During active motion (`send_joint_states` running within `active_window_s`),
+        each `control_Pos_Vel` already triggers `recv()` on the CAN bus; verify those
+        passive feedback timestamps instead of holding `_io_lock` for 70-270 ms.
+        When idle, actively poll `refresh_motor_status` to catch 24V power loss.
+        """
+        with self._io_lock:
+            if self._closed or not self.motor_control or len(self.motors) < 7:
+                raise RuntimeError("从臂未初始化或已关闭")
+            now = time.monotonic()
+            if self._last_send_ts > 0.0 and (now - self._last_send_ts) <= active_window_s:
+                stale = [
+                    f"joint{i + 1}(id=0x{self.motors[i].SlaveID:02x})"
+                    for i in range(6)
+                    if (now - self._last_feedback_ts[i]) > feedback_timeout_s
+                ]
+                if stale:
+                    raise RuntimeError(
+                        f"从臂运动中电机反馈超时（请检查 24V 供电与 CAN 线）: {', '.join(stale)}"
+                    )
+                return
+            measured = self._refresh_and_verify_locked(require_arm_joints=True)
+            if not all(joint in measured for joint in ARM_JOINTS):
+                raise RuntimeError("从臂电机反馈不完整")
+
     def disable_at_home(self) -> None:
         with self._io_lock:
             if self._closed:
                 raise RuntimeError("从臂已断开，无法确认回零")
-            self._refresh_and_verify_locked(require_arm_joints=True)
-            _require_home_pose({joint: motor.state_q for joint, motor in zip(ALL_JOINTS, self.motors)})
+            measured = self._refresh_and_verify_locked(require_arm_joints=True)
+            _require_home_pose(measured)
             self.disable_all()
 
     def send_joint_states(self, js: dict[str, float]) -> None:
@@ -310,6 +360,9 @@ class SlaveArm:
                 v = js.get(k)
                 if not isinstance(v, (int, float)) or not math.isfinite(v):
                     raise ValueError(f"Refusing to send incomplete/non-finite joint {k!r}: {v!r}")
+            prev_q = [self.motors[i].state_q for i in range(6)]
+            for i in range(6):
+                self.motors[i].state_q = float("nan")
             self.motor_control.control_Pos_Vel(self.motors[0], js["joint1"], 15)
             time.sleep(0.0005)
             self.motor_control.control_Pos_Vel(self.motors[1], js["joint2"], 15)
@@ -322,7 +375,14 @@ class SlaveArm:
             time.sleep(0.0005)
             self.motor_control.control_Pos_Vel(self.motors[5], js["joint6"], 15)
             time.sleep(0.0005)
-            self.motor_control.control_pos_force(self.motors[6], js["gripper"], 2000, 350)
+            self.motor_control.control_pos_force(self.motors[6], js["gripper"], 2000, self.gripper_force)
+            now = time.monotonic()
+            self._last_send_ts = now
+            for i in range(6):
+                if math.isfinite(self.motors[i].state_q):
+                    self._last_feedback_ts[i] = now
+                else:
+                    self.motors[i].state_q = prev_q[i]
 
     def recover(self) -> dict[str, float]:
         """Re-handshake all motors after a single CAN/power line was reconnected."""
@@ -475,6 +535,9 @@ class MockSlave:
     def refresh_and_get_measured_joint_states(self, require_arm_joints: bool = False) -> dict[str, float]:
         with self._io_lock:
             return dict(self._pose)
+
+    def check_health(self, **_kwargs) -> None:
+        return None
 
     def disable_at_home(self) -> None:
         with self._io_lock:
@@ -676,9 +739,7 @@ class Controller:
             elif cur_slave_port:
                 for slave in slaves:
                     try:
-                        measured = slave.refresh_and_get_measured_joint_states(require_arm_joints=True)
-                        if not all(joint in measured for joint in ARM_JOINTS):
-                            raise RuntimeError("从臂电机反馈不完整")
+                        slave.check_health()
                     except Exception as e:  # noqa: BLE001
                         self._handle_slave_disconnect(str(e))
                         return
@@ -702,7 +763,12 @@ class Controller:
             if need_slave:
                 port = detect_slave_port(self.cfg.slave_port)
                 if port:
-                    slave = SlaveArm(port, self.cfg.baudrate, "slave_1")
+                    slave = SlaveArm(
+                        port,
+                        self.cfg.baudrate,
+                        "slave_1",
+                        gripper_force=self.cfg.gripper_force,
+                    )
                     try:
                         measured = slave.setup()
                     except Exception as e:  # noqa: BLE001
@@ -1742,17 +1808,21 @@ class Controller:
         with self.lock:
             if self.mode != "transition" or self.transition_kind != "to_home":
                 return
-            try:
-                for slave in self.slaves:
-                    slave.disable_at_home()
-            except Exception as e:  # noqa: BLE001
+            slaves = list(self.slaves)
+        try:
+            for slave in slaves:
+                slave.disable_at_home()
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
                 self.last_error = f"回零失能失败: {e}"
                 self._stop_active_locked()
                 self.mode = "paused"
-                return
-            self._stop_active_locked()
-            self.mode = "standby"
-            log.info("Home measured; slave torque disabled")
+            return
+        with self.lock:
+            if self.mode == "transition" and self.transition_kind == "to_home":
+                self._stop_active_locked()
+                self.mode = "standby"
+                log.info("Home measured; slave torque disabled")
 
     def _update_playback(self) -> Optional[dict[str, float]]:
         with self.lock:

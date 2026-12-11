@@ -78,6 +78,7 @@ class Config:
     # --- web ---
     ws_push_hz: int
     master_baudrate: int | None = None
+    gripper_force: int = 350
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -114,4 +115,5 @@ class Config:
             auto_play_delay_s=_env_float("REBOT_AUTO_PLAY_DELAY", 3.0),
             ws_push_hz=_env_int("REBOT_WS_PUSH_HZ", 10),
             master_baudrate=_env_int("MASTER_BAUDRATE", 0) or None,
+            gripper_force=max(50, min(5000, _env_int("REBOT_GRIPPER_FORCE", 350))),
         )
