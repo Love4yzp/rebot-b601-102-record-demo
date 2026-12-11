@@ -433,7 +433,6 @@ class MockSlave:
         self._io_lock = threading.RLock()
         self.torque_enabled: bool = False
         self._pose: dict[str, float] = {k: 0.0 for k in ALL_JOINTS}
-        self.last_shutdown_duration_s: float = 0.0
 
     def setup(self) -> dict[str, float]:
         with self._io_lock:
@@ -478,9 +477,6 @@ class MockSlave:
         settle_s: float = 0.35,
     ) -> None:
         with self._io_lock:
-            measured = from_js or self._pose
-            max_delta = max(abs(float(measured.get(k, 0.0))) for k in ARM_JOINTS)
-            self.last_shutdown_duration_s = max(min_duration, max_delta / max(0.1, max_vel_rad_s))
             self._pose = {k: 0.0 for k in ALL_JOINTS}
             self.torque_enabled = False
 
