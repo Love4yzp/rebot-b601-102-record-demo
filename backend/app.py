@@ -136,7 +136,7 @@ def build_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/api/actions/record/start", response_model=StateSnapshot)
     async def record_start(req: RecordStartRequest):
         try:
-            controller.start_record(req.name)
+            await run_in_threadpool(controller.start_record, req.name)
         except ControllerError as e:
             raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**controller.snapshot())
@@ -206,7 +206,10 @@ def build_app(cfg: Config | None = None) -> FastAPI:
 
     @app.post("/api/resume", response_model=StateSnapshot)
     async def resume():
-        controller.resume()
+        try:
+            controller.resume()
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**controller.snapshot())
 
     @app.post("/api/safety", response_model=StateSnapshot)

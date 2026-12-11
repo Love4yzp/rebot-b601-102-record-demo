@@ -49,15 +49,30 @@ function HardwarePills({
 
 function EstopButton({
   mode,
+  recovering,
   onPause,
   onResume,
   disabled,
 }: {
   mode: StateSnapshot["mode"] | null;
+  recovering: boolean;
   onPause: () => void;
   onResume: () => void;
   disabled?: boolean;
 }) {
+  if (recovering) {
+    return (
+      <button
+        type="button"
+        className="estop-btn"
+        onClick={onPause}
+        disabled={disabled}
+        title="紧急中止当前复位动作（快捷键 Esc）"
+      >
+        ■ 中止复位
+      </button>
+    );
+  }
   if (mode === "paused") {
     return (
       <button
@@ -100,7 +115,7 @@ export function StatusBanner({
         <span className="brand">rebot 控制台</span>
         <span className="status-banner__center">{connected ? "同步状态中..." : "离线"}</span>
         <span className="status-banner__action">
-          <EstopButton mode={null} onPause={onPause} onResume={onResume} disabled />
+          <EstopButton mode={null} recovering={false} onPause={onPause} onResume={onResume} disabled />
         </span>
       </div>
     );
@@ -139,14 +154,14 @@ export function StatusBanner({
           )}
         </span>
         <span className="status-banner__action">
-          <EstopButton mode={snapshot.mode} onPause={onPause} onResume={onResume} />
+          <EstopButton mode={snapshot.mode} recovering={snapshot.recovering} onPause={onPause} onResume={onResume} />
         </span>
       </div>
     );
   }
 
   const style = MODE_STYLE[snapshot.mode];
-  const elapsed = modeStartTs != null ? snapshot.ts - modeStartTs : 0;
+  const elapsed = modeStartTs != null ? Math.max(0, snapshot.ts - modeStartTs) : 0;
 
   let detail = "";
   if (snapshot.mode === "follow") {
@@ -191,7 +206,7 @@ export function StatusBanner({
       {detail ? <span className="status-banner__detail">{detail}</span> : null}
       <HardwarePills snapshot={snapshot} inverted />
       <span className="status-banner__action">
-        <EstopButton mode={snapshot.mode} onPause={onPause} onResume={onResume} />
+        <EstopButton mode={snapshot.mode} recovering={snapshot.recovering} onPause={onPause} onResume={onResume} />
       </span>
     </div>
   );

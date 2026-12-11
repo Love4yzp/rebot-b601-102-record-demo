@@ -7,7 +7,9 @@ type Sort = "recent" | "name" | "duration";
 interface Props {
   actions: ActionMeta[];
   settings: SettingsState;
+  selectedIds: string[];
   playDisabled: boolean;
+  onToggleSelect: (id: string) => void;
   onClose: () => void;
   onChange: () => void;
   onToggleAutoPlay: (id: string) => void;
@@ -16,7 +18,9 @@ interface Props {
 export function ActionPicker({
   actions,
   settings,
+  selectedIds,
   playDisabled,
+  onToggleSelect,
   onClose,
   onChange,
   onToggleAutoPlay,
@@ -90,22 +94,26 @@ export function ActionPicker({
               {q.trim() ? `没有匹配「${q}」的动作` : "动作库为空"}
             </div>
           ) : (
-            visible.map((a) => (
-              <RecordingRow
-                key={a.id}
-                action={a}
-                variant="picker"
-                playDisabled={playDisabled}
-                showDelete
-                isAutoPlay={
-                  settings.auto_play_enabled &&
-                  settings.auto_play_action_ids.includes(a.id)
-                }
-                onToggleAutoPlay={onToggleAutoPlay}
-                onChange={onChange}
-                onPlayed={onClose}
-              />
-            ))
+            visible.map((a) => {
+              const idx = selectedIds.indexOf(a.id);
+              return (
+                <RecordingRow
+                  key={a.id}
+                  action={a}
+                  variant="picker"
+                  playDisabled={playDisabled}
+                  showDelete
+                  selectable
+                  selected={idx >= 0}
+                  queueOrder={idx >= 0 ? idx + 1 : undefined}
+                  onToggleSelect={onToggleSelect}
+                  isAutoPlay={settings.auto_play_action_ids.includes(a.id)}
+                  onToggleAutoPlay={onToggleAutoPlay}
+                  onChange={onChange}
+                  onPlayed={onClose}
+                />
+              );
+            })
           )}
         </div>
       </div>

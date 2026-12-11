@@ -9,7 +9,10 @@ interface Props {
   modeStartTs: number | null;
   actions: ActionMeta[];
   settings: SettingsState;
+  selectedIds: string[];
   playDisabled: boolean;
+  onToggleSelect: (id: string) => void;
+  onClearSelection: () => void;
   onChange: () => void;
   onSettingsChange: (next: SettingsState) => void;
   onToggleAutoPlay: (actionId: string) => void;
@@ -23,7 +26,10 @@ export function StageMain({
   modeStartTs,
   actions,
   settings,
+  selectedIds,
   playDisabled,
+  onToggleSelect,
+  onClearSelection,
   onChange,
   onSettingsChange,
   onToggleAutoPlay,
@@ -38,7 +44,10 @@ export function StageMain({
         snapshot={snapshot}
         actions={actions}
         settings={settings}
+        selectedIds={selectedIds}
         playDisabled={playDisabled}
+        onToggleSelect={onToggleSelect}
+        onClearSelection={onClearSelection}
         onChange={onChange}
         onSettingsChange={onSettingsChange}
         onToggleAutoPlay={onToggleAutoPlay}
@@ -228,8 +237,10 @@ export function StageMain({
                 onClick={async () => {
                   try {
                     toast.push("info", "开始慢速回零并重新握手电机...");
-                    await api.recover();
-                    toast.push("ok", "复位完成，请确认安全后回到待机");
+                    const after = await api.recover();
+                    if (after.mode === "paused" && !after.last_error?.includes("中止")) {
+                      toast.push("ok", "复位完成，请确认安全后回到待机");
+                    }
                   } catch (e) {
                     toast.push("err", `复位失败：${e instanceof Error ? e.message : String(e)}`);
                   }
@@ -315,7 +326,10 @@ function WorkspaceStage({
   snapshot,
   actions,
   settings,
+  selectedIds,
   playDisabled,
+  onToggleSelect,
+  onClearSelection,
   onChange,
   onSettingsChange,
   onToggleAutoPlay,
@@ -324,7 +338,10 @@ function WorkspaceStage({
   snapshot: StateSnapshot;
   actions: ActionMeta[];
   settings: SettingsState;
+  selectedIds: string[];
   playDisabled: boolean;
+  onToggleSelect: (id: string) => void;
+  onClearSelection: () => void;
   onChange: () => void;
   onSettingsChange: (next: SettingsState) => void;
   onToggleAutoPlay: (actionId: string) => void;
@@ -333,7 +350,6 @@ function WorkspaceStage({
   const toast = useToast();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   const isFollow = snapshot.mode === "follow";
   const isOffline = snapshot.mode === "offline";
@@ -344,14 +360,7 @@ function WorkspaceStage({
     .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
     .slice(0, RECENT_LIMIT);
 
-  // Filter out deleted actions from queue selection
   const validSelected = selectedIds.filter((id) => actions.some((a) => a.id === id));
-
-  function toggleSelect(id: string) {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  }
 
   async function handlePlayQueue(mode: PlayMode) {
     if (validSelected.length === 0 || playDisabled) return;
@@ -551,7 +560,7 @@ function WorkspaceStage({
               <button
                 type="button"
                 className="rec-row__btn rec-row__btn--ghost"
-                onClick={() => setSelectedIds([])}
+                onClick={onClearSelection}
               >
                 清空
               </button>
@@ -593,11 +602,8 @@ function WorkspaceStage({
                   selectable
                   selected={idx >= 0}
                   queueOrder={idx >= 0 ? idx + 1 : undefined}
-                  onToggleSelect={toggleSelect}
-                  isAutoPlay={
-                    settings.auto_play_enabled &&
-                    settings.auto_play_action_ids.includes(a.id)
-                  }
+                  onToggleSelect={onToggleSelect}
+                  isAutoPlay={settings.auto_play_action_ids.includes(a.id)}
                   onToggleAutoPlay={onToggleAutoPlay}
                   onChange={onChange}
                 />

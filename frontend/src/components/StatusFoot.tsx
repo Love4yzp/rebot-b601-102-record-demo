@@ -22,13 +22,21 @@ export function StatusFoot({ connected, snapshot }: Props) {
     setBusy(true);
     try {
       await api.setSafety(!safety);
+    } catch (e) {
+      toast.push("err", `切换安全保护失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
     }
   };
 
+  const canRecover =
+    snapshot != null &&
+    slaveOn &&
+    !snapshot.recovering &&
+    (snapshot.mode === "standby" || snapshot.mode === "paused");
+
   const triggerRecover = async () => {
-    if (busy || !snapshot || !slaveOn) return;
+    if (busy || !canRecover) return;
     if (!window.confirm("复位将慢速回零、重新使能所有电机并同步软件位姿。继续？")) return;
     setBusy(true);
     try {
@@ -70,6 +78,8 @@ export function StatusFoot({ connected, snapshot }: Props) {
       await api.setMockHardware(
         which === "slave" ? { slave: !slaveOn } : { master: !masterOn },
       );
+    } catch (e) {
+      toast.push("err", `Mock 切换失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -137,8 +147,8 @@ export function StatusFoot({ connected, snapshot }: Props) {
         type="button"
         className="foot-bar__toggle"
         onClick={() => void triggerRecover()}
-        disabled={busy || !snapshot || !slaveOn || (snapshot?.recovering ?? false)}
-        title="电机线重插后：慢速回零 → 重新握手 → 同步软件位姿"
+        disabled={busy || !canRecover}
+        title="仅在待机或急停锁定态可用：慢速回零 → 重新握手 → 同步软件位姿"
       >
         🔧 复位
       </button>

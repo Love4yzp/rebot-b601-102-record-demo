@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ControllerMode, StateSnapshot } from "./types";
 
 export interface ModeTimers {
-  /** First snapshot.ts seen for the current mode (server wall-clock seconds). */
+  /** First snapshot.ts seen for the current mode/segment (server wall-clock seconds). */
   modeStartTs: number;
   /** Mode that started at modeStartTs (mirrors snapshot.mode). */
   mode: ControllerMode;
@@ -11,7 +11,7 @@ export interface ModeTimers {
 export interface WsState {
   connected: boolean;
   snapshot: StateSnapshot | null;
-  /** Server ts when the current mode was first observed; null until first snapshot. */
+  /** Server ts when the current mode or playback segment began; null until first snapshot. */
   modeStartTs: number | null;
 }
 
@@ -19,7 +19,7 @@ export function useWs(): WsState {
   const [connected, setConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
   const [modeStartTs, setModeStartTs] = useState<number | null>(null);
-  const lastModeRef = useRef<ControllerMode | null>(null);
+  const lastPhaseKeyRef = useRef<string | null>(null);
   const retryRef = useRef(0);
 
   useEffect(() => {
@@ -39,8 +39,9 @@ export function useWs(): WsState {
         try {
           const snap = JSON.parse(ev.data) as StateSnapshot;
           setSnapshot(snap);
-          if (lastModeRef.current !== snap.mode) {
-            lastModeRef.current = snap.mode;
+          const phaseKey = `${snap.mode}:${snap.active_action_id ?? ""}:${snap.active_queue_index}`;
+          if (lastPhaseKeyRef.current !== phaseKey) {
+            lastPhaseKeyRef.current = phaseKey;
             setModeStartTs(snap.ts);
           }
         } catch {

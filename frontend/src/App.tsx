@@ -28,9 +28,18 @@ function AppInner() {
   const { connected, snapshot, modeStartTs } = useWs();
   const [actions, setActions] = useState<ActionMeta[]>([]);
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_SETTINGS);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lastModeRef = useRef<string | null>(null);
+
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }, []);
+
+  const clearSelection = useCallback(() => setSelectedIds([]), []);
 
   const handlePause = useCallback(async () => {
     try {
@@ -82,41 +91,47 @@ function AppInner() {
     }
   }, [snapshot, refresh]);
 
-  // Global Esc hotkey for emergency stop when actively moving
+  // Global Esc hotkey for emergency stop when actively moving or recovering
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key !== "Escape" || pickerOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const m = snapshot?.mode;
-      if (m === "playback" || m === "transition" || m === "follow" || m === "record" || m === "return_to_follow") {
+      if (
+        snapshot?.recovering ||
+        m === "playback" ||
+        m === "transition" ||
+        m === "follow" ||
+        m === "record" ||
+        m === "return_to_follow"
+      ) {
         e.preventDefault();
         void handlePause();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [snapshot?.mode, pickerOpen, handlePause]);
+  }, [snapshot?.mode, snapshot?.recovering, pickerOpen, handlePause]);
 
   const handleToggleAutoPlay = useCallback(
     async (actionId: string) => {
       try {
-        const isCurrentlyThis =
-          settings.auto_play_enabled && settings.auto_play_action_ids.includes(actionId);
-        const nextIds = isCurrentlyThis
+        const exists = settings.auto_play_action_ids.includes(actionId);
+        const nextIds = exists
           ? settings.auto_play_action_ids.filter((id) => id !== actionId)
-          : [actionId];
+          : [...settings.auto_play_action_ids, actionId];
         const next = await api.updateSettings({
           auto_play_action_ids: nextIds,
-          auto_play_enabled: nextIds.length > 0,
+          auto_play_enabled: nextIds.length > 0 ? true : false,
         });
         setSettings(next);
         const act = actions.find((a) => a.id === actionId);
         toast.push(
           "ok",
-          next.auto_play_enabled
-            ? `已设「${act?.name ?? actionId}」为开机自动循环`
-            : "已取消开机自动循环",
+          !exists
+            ? `已将「${act?.name ?? actionId}」加入开机自动循环`
+            : `已从开机自动循环移除「${act?.name ?? actionId}」`,
         );
       } catch (e) {
         toast.push("err", `设置失败：${e instanceof Error ? e.message : String(e)}`);
@@ -172,7 +187,10 @@ function AppInner() {
               modeStartTs={modeStartTs}
               actions={actions}
               settings={settings}
+              selectedIds={selectedIds}
               playDisabled={playDisabled}
+              onToggleSelect={toggleSelect}
+              onClearSelection={clearSelection}
               onChange={() => void refresh()}
               onSettingsChange={setSettings}
               onToggleAutoPlay={(id) => void handleToggleAutoPlay(id)}
@@ -187,7 +205,9 @@ function AppInner() {
         <ActionPicker
           actions={actions}
           settings={settings}
+          selectedIds={selectedIds}
           playDisabled={playDisabled}
+          onToggleSelect={toggleSelect}
           onClose={() => setPickerOpen(false)}
           onChange={() => void refresh()}
           onToggleAutoPlay={(id) => void handleToggleAutoPlay(id)}

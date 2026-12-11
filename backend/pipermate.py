@@ -4,7 +4,8 @@
 Responsibilities:
 - Define the single source of truth for B601-DM 7-axis soft limits (deg & rad).
 - Safely initialize and read the 7 FashionStar servos (IDs 0..6) with per-servo
-  multi-turn reset (avoiding broadcast 0xFF) and multi-turn angle unwrapping.
+  multi-turn reset (avoiding broadcast 0xFF), cache invalidation before each read
+  (so 12V power loss is detected immediately), and multi-turn angle unwrapping.
 - Provide a read-only probe (`probe_master_port`) to disambiguate multiple CH340
   USB-serial adapters without unlocking or commanding any servo.
 """
@@ -41,7 +42,7 @@ JOINT_RAD_LIMITS: dict[str, tuple[float, float]] = {
 GRIPPER_RATIO = 6.0
 
 # Leader raw servo ranges (before direction flip) for multi-turn unwrapping
-_LEADER_RAW_RANGES: dict[int, tuple[float, float]] = {
+LEADER_RAW_RANGES: dict[int, tuple[float, float]] = {
     0: (-145.0, 145.0),
     1: (0.0, 170.0),
     2: (-200.0, 0.0),
@@ -63,7 +64,11 @@ def unwrap_angle_deg(value: float, min_deg: float, max_deg: float) -> float:
 
 
 def clamp_joint_states_rad(js: dict[str, float]) -> dict[str, float]:
-    """Clamp a follower joint-state dict (radians) into hard software limits."""
+    """Clamp finite follower joint-state values (radians) into hard software limits.
+
+    Non-finite values are NOT silently dropped to 0.0; callers checking completeness
+    will see missing keys and trigger safety fault handling.
+    """
     out: dict[str, float] = {}
     for k, v in js.items():
         if not isinstance(v, (int, float)) or not math.isfinite(v):
@@ -77,6 +82,19 @@ def clamp_joint_states_rad(js: dict[str, float]) -> dict[str, float]:
     return out
 
 
+def _clear_monitor_cache(handler: StaraiPortHandler, servo_ids: list[int]) -> None:
+    """Reset SDK cached angle_monitor before polling so power-loss / unplug
+    never returns stale positions indefinitely.
+    """
+    servos = getattr(handler, "servos", None)
+    if not isinstance(servos, dict):
+        return
+    for sid in servo_ids:
+        servo_info = servos.get(sid)
+        if servo_info is not None and hasattr(servo_info, "angle_monitor"):
+            servo_info.angle_monitor = None
+
+
 def probe_master_port(
     port: str,
     baud: int = 115200,
@@ -85,16 +103,21 @@ def probe_master_port(
     """Read-only handshake to verify whether a CH340 port is the reBot Arm 102 leader.
 
     Queries a single servo monitor frame without unlocking torque or resetting
-    multi-turn counters. Returns True only if a finite numeric angle is returned.
+    multi-turn counters. Returns True only if a fresh finite numeric angle is returned.
     """
     handler: Optional[StaraiPortHandler] = None
     try:
         handler = StaraiPortHandler(port, baud)
+        # Avoid toggling DTR/RTS on unrelated CH340 boards where pyserial exposes them.
+        uart = getattr(handler, "uart", None)
+        if uart is not None:
+            try:
+                uart.dtr = False
+                uart.rts = False
+            except Exception:  # noqa: BLE001
+                pass
         handler.openPort()
-        # Tighten serial timeout if underlying pyserial object is exposed.
-        ser = getattr(handler, "ser", None) or getattr(handler, "serial", None)
-        if ser is not None and hasattr(ser, "timeout"):
-            ser.timeout = 0.15
+        _clear_monitor_cache(handler, [servo_id])
         monitor = handler.sync_read["Monitor"]({"probe": servo_id})
         item = monitor.get("probe") if isinstance(monitor, dict) else None
         pos = getattr(item, "current_position", None) if item is not None else None
@@ -148,6 +171,14 @@ class PiPER_MateAgilex:
             except Exception as e:  # noqa: BLE001
                 log.debug("reset_multi_turn_angle(id=%d) warning: %s", servo_id, e)
 
+        # Verify all servos actually answer at least once during setup.
+        initial = self.get_fashionstar_joint_states()
+        if len(initial) < len(self.joint_names):
+            self.close()
+            raise serial.SerialException(
+                f"Master arm on {fashionstar_port} did not respond on all servos"
+            )
+
         log.info("Master arm initialized on %s (servos=%s)", fashionstar_port, self.servo_ids)
 
     @staticmethod
@@ -160,7 +191,7 @@ class PiPER_MateAgilex:
 
     def servoangle2jointstate(self, servo_id: int, servo_angle: float) -> float:
         """Convert raw leader servo degrees into clamped follower radians."""
-        raw_lo, raw_hi = _LEADER_RAW_RANGES.get(servo_id, (-180.0, 180.0))
+        raw_lo, raw_hi = LEADER_RAW_RANGES.get(servo_id, (-180.0, 180.0))
         servo_angle = unwrap_angle_deg(float(servo_angle), raw_lo, raw_hi)
 
         if servo_id in range(6):
@@ -182,27 +213,34 @@ class PiPER_MateAgilex:
         return 0.0
 
     def get_fashionstar_joint_states(self) -> dict[str, float]:
-        """Read all leader servos and return follower-space radians."""
+        """Read all leader servos and return follower-space radians.
+
+        Invalidates cached angles before polling so 12V power loss or a loose
+        servo bus cable raises SerialException instead of repeating stale values.
+        """
+        servos_id = dict(zip(self.joint_names, self.servo_ids))
+        _clear_monitor_cache(self.fashionstar_handler, self.servo_ids)
         try:
-            servos_id = dict(zip(self.joint_names, self.servo_ids))
             monitor_data = self.fashionstar_handler.sync_read["Monitor"](servos_id)
-            joint_states: dict[str, float] = {}
-            for joint_name in self.joint_names:
-                servo_id = servos_id[joint_name]
-                item = monitor_data.get(joint_name)
-                if item is None or item.current_position is None:
-                    raise serial.SerialException(
-                        f"Servo {joint_name} (id={servo_id}) did not respond"
-                    )
-                joint_states[joint_name] = self.servoangle2jointstate(
-                    servo_id, item.current_position
-                )
-            return joint_states
         except (serial.SerialException, OSError):
             raise
         except Exception as e:  # noqa: BLE001
-            log.warning("Failed to read master joint states: %s", e)
-            return {}
+            raise serial.SerialException(f"Master sync_read failed: {e}") from e
+
+        if not isinstance(monitor_data, dict):
+            raise serial.SerialException("Master sync_read returned invalid response")
+
+        joint_states: dict[str, float] = {}
+        for joint_name in self.joint_names:
+            servo_id = servos_id[joint_name]
+            item = monitor_data.get(joint_name)
+            pos = getattr(item, "current_position", None) if item is not None else None
+            if not isinstance(pos, (int, float)) or not math.isfinite(pos):
+                raise serial.SerialException(
+                    f"Servo {joint_name} (id={servo_id}) did not respond"
+                )
+            joint_states[joint_name] = self.servoangle2jointstate(servo_id, pos)
+        return joint_states
 
     def disable_torque(self) -> None:
         try:

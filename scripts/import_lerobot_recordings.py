@@ -5,8 +5,9 @@ LeRobot recordings store raw leader joint angles in degrees:
   shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos,
   wrist_flex.pos, wrist_yaw.pos, wrist_roll.pos, gripper.pos
 
-This script applies the exact SeeedB601DMFollower direction/scale/limit mapping
-and converts each frame to follower radians expected by rebot-record.
+This script unwraps multi-turn servo offsets, validates completeness & finiteness,
+applies the exact SeeedB601DMFollower direction/scale/limit mapping, and converts
+each frame to follower radians expected by rebot-record.
 
 Usage:
   uv run python scripts/import_lerobot_recordings.py <src_file_or_dir> [--dest ./recordings] [--dry-run]
@@ -19,31 +20,39 @@ import math
 import sys
 from pathlib import Path
 
-# Allow running from repo root without editable install
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.pipermate import JOINT_ANGLE_LIMITS
+from backend.pipermate import JOINT_ANGLE_LIMITS, LEADER_RAW_RANGES, unwrap_angle_deg
 from backend.storage import ActionLibrary
 
 # Exact mapping verified against lerobot_robot_seeed_b601/config_seeed_b601_dm_follower.py
-LEROBOT_TO_REBOT: list[tuple[str, str, float]] = [
-    ("shoulder_pan.pos", "joint1", -1.0),
-    ("shoulder_lift.pos", "joint2", -1.0),
-    ("elbow_flex.pos", "joint3", 1.0),
-    ("wrist_flex.pos", "joint4", 1.0),
-    ("wrist_yaw.pos", "joint5", 1.0),
-    ("wrist_roll.pos", "joint6", -1.0),
-    ("gripper.pos", "gripper", -6.0),
+LEROBOT_TO_REBOT: list[tuple[int, str, str, float]] = [
+    (0, "shoulder_pan.pos", "joint1", -1.0),
+    (1, "shoulder_lift.pos", "joint2", -1.0),
+    (2, "elbow_flex.pos", "joint3", 1.0),
+    (3, "wrist_flex.pos", "joint4", 1.0),
+    (4, "wrist_yaw.pos", "joint5", 1.0),
+    (5, "wrist_roll.pos", "joint6", -1.0),
+    (6, "gripper.pos", "gripper", -6.0),
 ]
 
 
 def convert_frame_action(action: dict[str, float]) -> dict[str, float]:
-    """Convert one LeRobot raw leader-deg action dict to follower-rad joint_states."""
+    """Convert one LeRobot raw leader-deg action dict to follower-rad joint_states.
+
+    Raises ValueError if any required joint is missing or non-finite (NaN/Inf).
+    """
     out: dict[str, float] = {}
-    for src_key, dst_key, direction in LEROBOT_TO_REBOT:
-        raw_deg = float(action.get(src_key, 0.0))
+    for servo_id, src_key, dst_key, direction in LEROBOT_TO_REBOT:
+        if src_key not in action:
+            raise ValueError(f"Missing joint key {src_key!r} in frame action")
+        raw_val = action[src_key]
+        if not isinstance(raw_val, (int, float)) or not math.isfinite(raw_val):
+            raise ValueError(f"Non-finite value for {src_key!r}: {raw_val!r}")
+        raw_lo, raw_hi = LEADER_RAW_RANGES[servo_id]
+        raw_deg = unwrap_angle_deg(float(raw_val), raw_lo, raw_hi)
         deg = raw_deg * direction
         lo, hi = JOINT_ANGLE_LIMITS[dst_key]
         clamped_deg = max(lo, min(hi, deg))
@@ -55,23 +64,29 @@ def convert_lerobot_file(path: Path, end_hold_s: float = 0.15) -> tuple[str, lis
     """Convert a single demo-switcher JSON file and return (name, frames, stats)."""
     data = json.loads(path.read_text(encoding="utf-8"))
     raw_frames = data.get("frames", [])
-    if not raw_frames:
-        raise ValueError(f"{path.name}: no frames found")
+    valid_items = [item for item in raw_frames if isinstance(item, dict) and isinstance(item.get("action"), dict)]
+    if not valid_items:
+        raise ValueError(f"{path.name}: no valid action frames found")
 
     name = str(data.get("name") or path.stem).strip() or path.stem
-    t0 = float(raw_frames[0].get("t", 0.0))
+    t0 = float(valid_items[0].get("t", 0.0))
+    if not math.isfinite(t0):
+        raise ValueError(f"{path.name}: invalid initial timestamp")
+
     frames: list[dict] = []
     max_step_rad = 0.0
     max_vel_rad_s = 0.0
     prev_js: dict[str, float] | None = None
-    prev_t: float = 0.0
+    prev_t: float = -1.0
 
-    for item in raw_frames:
-        act = item.get("action")
-        if not isinstance(act, dict):
-            continue
-        t = max(0.0, float(item.get("t", 0.0)) - t0)
-        js = convert_frame_action(act)
+    for idx, item in enumerate(valid_items):
+        raw_t = float(item.get("t", 0.0))
+        if not math.isfinite(raw_t):
+            raise ValueError(f"{path.name}: non-finite timestamp at frame {idx}")
+        t = raw_t - t0
+        if t < prev_t:
+            raise ValueError(f"{path.name}: non-monotonic timestamp at frame {idx} ({t:.4f} < {prev_t:.4f})")
+        js = convert_frame_action(item["action"])
         if prev_js is not None:
             dt = max(1e-3, t - prev_t)
             for k in ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6"):
@@ -81,12 +96,9 @@ def convert_lerobot_file(path: Path, end_hold_s: float = 0.15) -> tuple[str, lis
                 vel = step / dt
                 if vel > max_vel_rad_s:
                     max_vel_rad_s = vel
-        frames.append({"t": round(t, 4), "joint_states": js})
+        frames.append({"t": round(max(0.0, t), 4), "joint_states": js})
         prev_js = js
         prev_t = t
-
-    if not frames:
-        raise ValueError(f"{path.name}: no valid action frames")
 
     if end_hold_s > 0:
         last = frames[-1]
@@ -119,15 +131,23 @@ def main() -> int:
 
     library = None if args.dry_run else ActionLibrary(args.dest)
     existing_names = {a.name for a in library.list()} if library else set()
+    failures = 0
 
     for src in sources:
-        name, frames, stats = convert_lerobot_file(src)
+        try:
+            name, frames, stats = convert_lerobot_file(src)
+        except Exception as e:  # noqa: BLE001
+            failures += 1
+            print(f"[ERROR]   {src.name}: {e}", file=sys.stderr)
+            continue
+
         tag = "[DRY-RUN]" if args.dry_run else "[IMPORT]"
         if not args.dry_run and name in existing_names:
             print(f"[SKIP]    {src.name} -> '{name}' already exists in {args.dest}")
             continue
         if library is not None:
             created = library.create(frames=frames, name=name, default_play_mode=args.default_mode)
+            existing_names.add(name)
             suffix = f"id={created.id}"
         else:
             suffix = "ok"
@@ -137,7 +157,7 @@ def main() -> int:
             f"max_vel={stats['max_vel_rad_s']:.2f} rad/s | {suffix}"
         )
 
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

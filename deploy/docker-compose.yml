@@ -34,10 +34,12 @@ services:
       REBOT_SAFETY_DEFAULT: "${REBOT_SAFETY_DEFAULT:-1}"
       REBOT_AUTO_PLAY_ACTION: "${REBOT_AUTO_PLAY_ACTION:-}"
       REBOT_AUTO_PLAY_DELAY: "${REBOT_AUTO_PLAY_DELAY:-3.0}"
+      REBOT_MODE_LOCK_PATH: "${REBOT_MODE_LOCK_PATH:-}"
     volumes:
       - /dev:/dev
       - ../recordings:/app/recordings
-      - ../frontend/dist:/app/frontend/dist:ro
+      # Frontend dist is built inside the Docker image (Stage 1); do NOT bind-mount
+      # an empty host ../frontend/dist over it.
       - ../backend:/app/backend:ro
     device_cgroup_rules:
       # CH340 USB→serial (master) — char major 188

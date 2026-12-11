@@ -65,9 +65,12 @@ def _step_until(ctrl: Controller, predicate, timeout_s: float = 2.0, dt: float =
         ctrl._tick_autoplay()
         mode = ctrl.mode
         if mode == "transition":
-            js = ctrl._update_transition()
+            js, should_disable = ctrl._update_transition()
             if js:
                 ctrl._send_safely(js, dt, source="transition")
+            if should_disable:
+                for s in list(ctrl.slaves):
+                    s.disable_all()
         elif mode == "playback":
             js = ctrl._update_playback()
             if js:
@@ -313,3 +316,147 @@ def test_lerobot_conversion_and_angle_unwrap():
     assert math.isclose(converted["joint3"], math.radians(-45.0), rel_tol=1e-4)
     assert math.isclose(converted["joint6"], math.radians(-10.0), rel_tol=1e-4)
     assert math.isclose(converted["gripper"], math.radians(-180.0), rel_tol=1e-4)
+
+    # Multi-turn unwrap (365 deg → 5 deg → -5 deg after joint1 direction flip)
+    wrapped = convert_frame_action({
+        "shoulder_pan.pos": 365.0,
+        "shoulder_lift.pos": 0.0,
+        "elbow_flex.pos": 0.0,
+        "wrist_flex.pos": 0.0,
+        "wrist_yaw.pos": 0.0,
+        "wrist_roll.pos": 0.0,
+        "gripper.pos": 0.0,
+    })
+    assert math.isclose(wrapped["joint1"], math.radians(-5.0), rel_tol=1e-4)
+
+    # Reject NaN and missing keys
+    with pytest.raises(ValueError):
+        convert_frame_action({"shoulder_pan.pos": float("nan")})
+    with pytest.raises(ValueError):
+        convert_frame_action({"shoulder_pan.pos": 0.0})
+
+
+def test_p0_missing_or_nan_joint_triggers_safety_pause_never_zero(tmp_path: Path):
+    lib = ActionLibrary(tmp_path)
+    corrupt = lib.create(
+        frames=[
+            {"t": 0.0, "joint_states": {"joint1": 0.4, "joint2": -0.5, "joint3": -0.5, "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0}},
+            {"t": 0.04, "joint_states": {"joint1": float("nan"), "joint2": -0.5, "joint3": -0.5, "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0}},
+            {"t": 0.1, "joint_states": {"joint1": 0.4, "joint2": -0.5, "joint3": -0.5, "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0}},
+        ],
+        name="nan_frame",
+    )
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=False)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+    ctrl.last_output_joint_states = {
+        "joint1": 0.4, "joint2": -0.5, "joint3": -0.5,
+        "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0,
+    }
+    ctrl.slaves[0].send_joint_states(ctrl.last_output_joint_states)
+
+    ctrl.start_playback(corrupt.id, mode="once")
+    assert _step_until(ctrl, lambda: ctrl.mode == "paused", timeout_s=2.0)
+    assert ctrl.last_error and "缺失或含非法值" in ctrl.last_error
+    # Joint1 must stay near 0.4, never slammed to 0.0
+    assert ctrl.slaves[0].get_measured_joint_states()["joint1"] > 0.3
+
+
+def test_p0_safe_shutdown_adaptive_duration_for_large_pose(tmp_path: Path):
+    lib = ActionLibrary(tmp_path)
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=False)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+    slave = ctrl.slaves[0]
+    ctrl.last_output_joint_states = {
+        "joint1": 0.0, "joint2": -2.5, "joint3": -3.0,
+        "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0,
+    }
+    ctrl.release_hardware()
+    # 3.0 rad / 0.6 rad/s = 5.0s (> fixed 2.0s)
+    assert slave.last_shutdown_duration_s >= 4.99
+
+
+def test_p0_recover_blocks_motion_and_pause_aborts(tmp_path: Path):
+    import threading
+
+    lib = ActionLibrary(tmp_path)
+    act = _make_action(lib, "dance")
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=False, recover_blend_time_s=0.6)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+    ctrl.last_output_joint_states = {
+        "joint1": 1.0, "joint2": -1.0, "joint3": -1.0,
+        "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0,
+    }
+
+    t = threading.Thread(target=ctrl.recover)
+    t.start()
+    time.sleep(0.05)
+    assert ctrl.snapshot()["recovering"] is True
+
+    # Starting motion during recover must be rejected
+    with pytest.raises(ControllerError):
+        ctrl.start_playback(act.id, mode="once")
+
+    # Emergency stop aborts recover quickly
+    ctrl.pause()
+    t.join(timeout=1.0)
+    assert not t.is_alive()
+    assert ctrl.mode == "paused"
+    assert ctrl.snapshot()["recovering"] is False
+
+
+def test_p0_claim_hardware_concurrent_no_double_attach(tmp_path: Path):
+    import threading
+
+    lib = ActionLibrary(tmp_path)
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=True)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+    ctrl.release_hardware()
+
+    t1 = threading.Thread(target=ctrl.claim_hardware)
+    t2 = threading.Thread(target=ctrl.probe_hardware_once)
+    t1.start()
+    t2.start()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    assert ctrl.mode == "standby"
+    assert len(ctrl.slaves) == 1
+    assert ctrl.master is not None
+
+
+def test_p1_single_frame_action_finishes_cleanly(tmp_path: Path):
+    lib = ActionLibrary(tmp_path)
+    one = lib.create(
+        frames=[{"t": 0.0, "joint_states": {"joint1": 0.1, "joint2": -0.1, "joint3": -0.1, "joint4": 0.0, "joint5": 0.0, "joint6": 0.0, "gripper": 0.0}}],
+        name="single_pose",
+    )
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=False)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+    ctrl.start_playback(one.id, mode="once")
+    assert _step_until(ctrl, lambda: ctrl.mode == "standby", timeout_s=2.0)
+
+
+def test_p1_follow_to_playback_once_returns_to_follow(tmp_path: Path):
+    lib = ActionLibrary(tmp_path)
+    act = _make_action(lib, "nod", duration=0.08)
+    cfg = _make_cfg(tmp_path, mock_slave=True, mock_master=True)
+    ctrl = Controller(cfg, lib)
+    ctrl.probe_hardware_once()
+
+    ctrl.enter_follow()
+    assert _step_until(ctrl, lambda: ctrl.mode == "follow", timeout_s=2.0)
+
+    ctrl.start_playback(act.id, mode="once")
+    saw_return = False
+    def done():
+        nonlocal saw_return
+        if ctrl.mode == "return_to_follow":
+            saw_return = True
+        return saw_return and ctrl.mode == "follow"
+
+    assert _step_until(ctrl, done, timeout_s=3.0)
