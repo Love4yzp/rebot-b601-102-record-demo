@@ -16,11 +16,13 @@
   --text-inverse: #000000;
 
   --accent-idle: #34d399;
+  --accent-standby: #38bdf8;
   --accent-rec: #f87171;
   --accent-trans: #fbbf24;
   --accent-play: #60a5fa;
   --accent-return: #94a3b8;
   --accent-paused: #f59e0b;
+  --accent-released: #a78bfa;
 
   --radius: 4px;
   --radius-sm: 2px;
@@ -812,6 +814,162 @@ input {
     margin-left: auto;
     font-size: 14px;
     padding: 0 4px;
+  }
+
+  /* ── v2 hardware pills & standby controls ─────────── */
+  .status-banner__left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .hw-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .hw-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-dim);
+  }
+  .hw-pill__dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+  }
+  .hw-pill--on {
+    border-color: rgba(52, 211, 153, 0.4);
+    color: var(--text);
+  }
+  .hw-pill--on .hw-pill__dot {
+    background: var(--accent-idle);
+  }
+  .hw-pills--inverted .hw-pill {
+    background: rgba(0, 0, 0, 0.14);
+    border-color: rgba(0, 0, 0, 0.25);
+    color: #000;
+  }
+  .hw-pills--inverted .hw-pill--on .hw-pill__dot {
+    background: #065f46;
+  }
+  .hw-pills--inverted .hw-pill--off .hw-pill__dot {
+    background: rgba(0, 0, 0, 0.35);
+  }
+  .banner-inline-btn {
+    padding: 3px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-trans);
+    color: var(--accent-trans);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .banner-inline-btn:hover {
+    background: rgba(251, 191, 36, 0.14);
+  }
+
+  .control-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ctrl-btn {
+    height: 40px;
+    padding: 0 16px;
+    border-radius: var(--radius);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    border: 1px solid var(--border);
+    transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+  }
+  .ctrl-btn--primary {
+    border-color: var(--accent-idle);
+    color: var(--accent-idle);
+    background: rgba(52, 211, 153, 0.06);
+  }
+  .ctrl-btn--primary:hover:not(:disabled) {
+    background: var(--accent-idle);
+    color: var(--text-inverse);
+  }
+  .ctrl-btn--active {
+    border-color: var(--accent-idle);
+    background: var(--accent-idle);
+    color: var(--text-inverse);
+  }
+  .ctrl-btn--active:hover:not(:disabled) {
+    background: #5ee5b5;
+  }
+  .ctrl-btn--ghost {
+    color: var(--text-dim);
+    background: var(--surface-2);
+  }
+  .ctrl-btn--ghost:hover:not(:disabled) {
+    border-color: var(--border-hover);
+    color: var(--text);
+  }
+  .ctrl-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .quick-library__header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .quick-library__more.is-autoplay-on {
+    border-color: var(--accent-trans);
+    color: var(--accent-trans);
+  }
+  .queue-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    margin-top: 12px;
+    border-radius: var(--radius);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    background: rgba(96, 165, 250, 0.08);
+  }
+  .queue-bar__label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent-play);
+  }
+  .queue-bar__actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .rec-row__check {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hover);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-inverse);
+    flex-shrink: 0;
+  }
+  .rec-row__check.is-checked {
+    border-color: var(--accent-play);
+    background: var(--accent-play);
+  }
+  .rec-row__btn--ghost.is-autoplay {
+    border-color: var(--accent-trans);
+    color: var(--accent-trans);
   }
 }
 

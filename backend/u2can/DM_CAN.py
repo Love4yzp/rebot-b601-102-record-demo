@@ -97,6 +97,7 @@ class MotorControl:
         :param serial_device: serial object 串口对象
         """
         self.serial_ = serial_device
+        self.send_data_frame = MotorControl.send_data_frame.copy()
         self.motors_map = dict()
         self.data_save = bytes()  # save data
         if self.serial_.is_open:  # open the serial port

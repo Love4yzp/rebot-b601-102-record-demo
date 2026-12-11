@@ -8,8 +8,17 @@ from pydantic import BaseModel, Field
 
 
 PlayMode = Literal["loop", "once"]
+TransitionKind = Literal["to_action", "to_follow", "to_record", "to_home"]
 ControllerMode = Literal[
-    "follow", "record", "transition", "playback", "return_to_follow", "paused"
+    "offline",
+    "standby",
+    "follow",
+    "record",
+    "transition",
+    "playback",
+    "return_to_follow",
+    "paused",
+    "released",
 ]
 
 
@@ -51,7 +60,12 @@ class RecordStartRequest(BaseModel):
 
 
 class PlayRequest(BaseModel):
-    mode: PlayMode
+    mode: PlayMode = "once"
+
+
+class PlayQueueRequest(BaseModel):
+    action_ids: list[str] = Field(default_factory=list)
+    mode: PlayMode = "once"
 
 
 class SafetyRequest(BaseModel):
@@ -63,9 +77,26 @@ class ActionPatch(BaseModel):
     default_play_mode: Optional[PlayMode] = None
 
 
+class SettingsPatch(BaseModel):
+    auto_play_enabled: Optional[bool] = None
+    auto_play_action_ids: Optional[list[str]] = None
+    auto_play_delay_s: Optional[float] = None
+
+
+class MockHardwarePatch(BaseModel):
+    slave: Optional[bool] = None
+    master: Optional[bool] = None
+
+
 # ---------------------------------------------------------------------------
 # REST response models
 # ---------------------------------------------------------------------------
+
+class SettingsState(BaseModel):
+    auto_play_enabled: bool = False
+    auto_play_action_ids: list[str] = Field(default_factory=list)
+    auto_play_delay_s: float = 3.0
+
 
 class HealthResponse(BaseModel):
     ok: bool
@@ -77,10 +108,21 @@ class HealthResponse(BaseModel):
 class StateSnapshot(BaseModel):
     ts: float
     mode: ControllerMode
+    slave_connected: bool = False
+    master_connected: bool = False
+    slave_port: Optional[str] = None
+    master_port: Optional[str] = None
+    slave_torque_enabled: bool = False
     safety_enabled: bool = True
     recovering: bool = False
+    transition_kind: Optional[TransitionKind] = None
     active_action_id: Optional[str] = None
+    active_queue_ids: list[str] = Field(default_factory=list)
+    active_queue_index: int = 0
     active_play_mode: Optional[PlayMode] = None
+    auto_play_countdown_s: Optional[float] = None
+    hardware_status_hint: Optional[str] = None
+    mock_mode: bool = False
     frame_count: int
     recording_frames: Optional[int] = None
     joint_states: dict = Field(default_factory=dict)

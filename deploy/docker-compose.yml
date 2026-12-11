@@ -4,7 +4,11 @@
 # Before first deploy, verify char device majors on the host:
 #   ls -l /dev/ttyUSB0 /dev/ttyACM0
 # CH340 master typically major 188, HDSC CDC slave typically major 166.
-# If your host differs, edit `device_cgroup_rules` below.
+#
+# By default v2 auto-detects the slave (HDSC CDC) and probes all CH340 ports
+# read-only to find the real master arm (safe even with multiple CH340s).
+# Override MASTER_PORT / SLAVE_PORT with /dev/rebot-* or /dev/serial/by-path/*
+# if you want to pin physical USB ports.
 
 name: rebot-record
 
@@ -18,26 +22,29 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
-      - "1882:8000"
+      - "${REBOT_PORT:-5000}:8000"
     environment:
       PYTHONUNBUFFERED: "1"
-      # Stable udev symlinks (99-rebot-arms.rules on reDM) — survive replug/renumber
-      MASTER_PORT: /dev/rebot-master
-      SLAVE_PORT: /dev/rebot-slave
-      REBOT_RETURN_TIME: "2.0"
-      REBOT_TRANSITION_TIME: "0.6"
+      MASTER_PORT: "${MASTER_PORT:-}"
+      SLAVE_PORT: "${SLAVE_PORT:-}"
+      REBOT_RETURN_TIME: "${REBOT_RETURN_TIME:-2.0}"
+      REBOT_TRANSITION_TIME: "${REBOT_TRANSITION_TIME:-0.6}"
+      REBOT_FOLLOW_TRANSITION_TIME: "${REBOT_FOLLOW_TRANSITION_TIME:-1.5}"
+      REBOT_TRANSITION_MAX_VEL: "${REBOT_TRANSITION_MAX_VEL:-0.9}"
+      REBOT_SAFETY_DEFAULT: "${REBOT_SAFETY_DEFAULT:-1}"
+      REBOT_AUTO_PLAY_ACTION: "${REBOT_AUTO_PLAY_ACTION:-}"
+      REBOT_AUTO_PLAY_DELAY: "${REBOT_AUTO_PLAY_DELAY:-3.0}"
+      REBOT_MODE_LOCK_PATH: "${REBOT_MODE_LOCK_PATH:-}"
     volumes:
       - /dev:/dev
       - ../recordings:/app/recordings
-      - ../frontend/dist:/app/frontend/dist:ro
-      # Hot-mount backend source so `./car rebot-record sync` picks up changes
-      # without rebuilding the image. uv installs the project editable, so
-      # imports resolve through this mount.
+      # Frontend dist is built inside the Docker image (Stage 1); do NOT bind-mount
+      # an empty host ../frontend/dist over it.
       - ../backend:/app/backend:ro
     device_cgroup_rules:
-      # CH340 USB→serial (B601-DM master) — char major 188
+      # CH340 USB→serial (master) — char major 188
       - "c 188:* rmw"
-      # USB CDC ACM (HDSC SO102 slave on r2x) — char major 166
+      # USB CDC ACM (HDSC B601-DM slave) — char major 166
       - "c 166:* rmw"
-      # usb_ch343 (SO102 on ReTerminal DM, ttyCH343USB*) — char major 170
+      # usb_ch343 (ttyCH343USB* on some hosts) — char major 170
       - "c 170:* rmw"

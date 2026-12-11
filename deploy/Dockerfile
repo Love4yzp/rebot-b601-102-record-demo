@@ -36,5 +36,5 @@ RUN mkdir -p /app/recordings
 
 EXPOSE 8000
 
-# Use uv to run uvicorn so we get the project venv on PATH
-CMD ["uv", "run", "--no-dev", "uvicorn", "backend.app:app", "--host", "0.0.0.0", "--port", "8000"]
+# Use uv to run uvicorn without attempting network sync at container startup
+CMD ["uv", "run", "--no-sync", "--no-dev", "uvicorn", "backend.app:app", "--host", "0.0.0.0", "--port", "8000"]

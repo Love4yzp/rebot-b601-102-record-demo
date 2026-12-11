@@ -1,7 +1,7 @@
 [project]
 name = "rebot-record"
-version = "0.2.0"
-description = "rebot B601-DM master + SO102 slave teleop / record / playback service"
+version = "0.3.0"
+description = "reBot Arm 102 leader + B601-DM follower standby-first teleop / record / playback service"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -10,6 +10,12 @@ dependencies = [
     "pyserial>=3.5",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
 ]
 
 [tool.uv]
