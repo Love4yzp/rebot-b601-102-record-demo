@@ -80,8 +80,7 @@ def _step_until(ctrl: Controller, predicate, timeout_s: float = 2.0, dt: float =
             if js:
                 ctrl._send_safely(js, dt, source="transition")
             if should_disable:
-                for s in list(ctrl.slaves):
-                    s.disable_all()
+                ctrl._finish_home_and_disable()
         elif mode == "playback":
             js = ctrl._update_playback()
             if js:
@@ -243,6 +242,63 @@ def test_home_disable_and_recover_safety_guards(tmp_path: Path):
     assert not t.is_alive()
     assert ctrl.mode == "paused"
     assert ctrl.snapshot()["recovering"] is False
+
+
+def test_emergency_stop_requires_explicit_resume(tmp_path: Path):
+    lib = ActionLibrary(tmp_path)
+    action = _make_action(lib, "wave")
+    ctrl = Controller(_make_cfg(tmp_path, mock_master=True), lib)
+    ctrl.probe_hardware_once()
+    ctrl.pause()
+
+    for command in (
+        lambda: ctrl.start_playback(action.id, mode="once"),
+        ctrl.enter_follow,
+        ctrl.start_record,
+        ctrl.home_and_disable,
+        ctrl.enter_standby,
+        ctrl.release_hardware,
+    ):
+        with pytest.raises(ControllerError, match="锁定"):
+            command()
+        assert ctrl.mode == "paused"
+
+    ctrl.set_mock_hardware(slave=False)
+    ctrl.set_mock_hardware(slave=True)
+    assert ctrl.mode == "paused"
+    ctrl.resume()
+    ctrl.start_playback(action.id, mode="once")
+    assert ctrl.mode == "transition"
+
+
+def test_home_disable_requires_measured_position(tmp_path: Path, monkeypatch):
+    ctrl = Controller(_make_cfg(tmp_path), ActionLibrary(tmp_path))
+    ctrl.probe_hardware_once()
+    slave = ctrl.slaves[0]
+    monkeypatch.setattr(
+        slave, "refresh_and_get_measured_joint_states",
+        lambda **kwargs: _pose(0.5, 0.0, 0.0),
+    )
+    ctrl.home_and_disable()
+    assert _step_until(ctrl, lambda: ctrl.mode == "paused", timeout_s=1.0)
+    assert slave.torque_enabled
+    assert ctrl.last_error and "回零" in ctrl.last_error
+
+
+def test_failed_release_keeps_hardware_owned(tmp_path: Path, monkeypatch):
+    ctrl = Controller(_make_cfg(tmp_path), ActionLibrary(tmp_path))
+    ctrl.probe_hardware_once()
+    slave = ctrl.slaves[0]
+
+    def fail_to_home(**kwargs):
+        raise RuntimeError("未确认从臂回零到位")
+
+    monkeypatch.setattr(slave, "safe_shutdown", fail_to_home)
+    with pytest.raises(ControllerError, match="让权失败"):
+        ctrl.release_hardware()
+    assert ctrl.mode == "paused"
+    assert ctrl.slaves == [slave]
+    assert slave.torque_enabled
 
 
 def test_release_concurrent_claim_and_external_flock(tmp_path: Path):

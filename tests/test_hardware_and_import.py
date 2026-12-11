@@ -16,7 +16,8 @@ from unittest.mock import patch
 import pytest
 import serial
 
-from backend.controller import ALL_JOINTS, SlaveArm, detect_master_port, detect_slave_port
+from backend.config import Config
+from backend.controller import ALL_JOINTS, Controller, MockMaster, SlaveArm, detect_master_port, detect_slave_port
 from backend.pipermate import PiPER_MateAgilex, probe_master_port, unwrap_angle_deg
 from backend.storage import ActionLibrary
 from scripts.import_lerobot_recordings import (
@@ -51,6 +52,8 @@ class _FakeMotorControl:
         self.in_flight = 0
         self.max_concurrent = 0
         self.sent_positions: list[tuple] = []
+        self.positions = {sid: -0.1 * sid for sid in range(1, 8)}
+        self.track_position = True
 
     def _enter(self):
         self.in_flight += 1
@@ -80,7 +83,7 @@ class _FakeMotorControl:
     def refresh_motor_status(self, m):
         self._enter()
         if m.SlaveID in self.respond_ids:
-            m.state_q = -0.1 * m.SlaveID
+            m.state_q = self.positions[m.SlaveID]
         self._exit()
 
     def recv(self):
@@ -89,11 +92,15 @@ class _FakeMotorControl:
     def control_Pos_Vel(self, m, pos, vel):
         self._enter()
         self.sent_positions.append((m.SlaveID, pos, vel))
+        if self.track_position:
+            self.positions[m.SlaveID] = pos
         self._exit()
 
     def control_pos_force(self, m, pos, vel, force):
         self._enter()
         self.sent_positions.append((m.SlaveID, pos, vel, force))
+        if self.track_position:
+            self.positions[m.SlaveID] = pos
         self._exit()
 
 
@@ -157,6 +164,54 @@ def test_slave_real_pose_validation_locking_and_adaptive_shutdown():
             arm.safe_shutdown(from_js={**pose, "joint3": -3.0}, min_duration=2.0, max_vel_rad_s=0.6)
         assert len(fake_mc.sent_positions) >= 125 * 7
         assert arm.torque_enabled is False
+
+
+def test_slave_feedback_loss_stops_active_playback_and_reconnects_idle(tmp_path: Path):
+    cfg = Config.from_env()
+    cfg.mock = False
+    lib = ActionLibrary(tmp_path)
+    action = lib.create(
+        frames=[{"t": 0.0, "joint_states": dict.fromkeys(ALL_JOINTS, 0.0)}],
+        name="wave",
+    )
+    motor_control = _FakeMotorControl(None)
+    ctrl = Controller(cfg, lib)
+    with (
+        patch("backend.controller.serial.Serial", _FakeSerial),
+        patch("backend.controller.MotorControl", return_value=motor_control),
+        patch("backend.controller.detect_slave_port", return_value="/dev/ttyACM0"),
+        patch("backend.controller.detect_master_port", return_value=None),
+        patch("backend.controller.os.path.exists", return_value=True),
+        patch("backend.controller.time.sleep"),
+    ):
+        ctrl.probe_hardware_once()
+        ctrl.start_playback(action.id, mode="loop")
+
+        motor_control.respond_ids.remove(3)
+        ctrl.probe_hardware_once()
+        assert ctrl.mode == "offline"
+        assert not ctrl.slaves
+        assert not ctrl.play_queue
+
+        motor_control.respond_ids.add(3)
+        ctrl.probe_hardware_once()
+        assert ctrl.mode == "standby"
+        assert not ctrl.play_queue
+
+
+def test_shutdown_keeps_torque_if_home_not_confirmed():
+    motor_control = _FakeMotorControl(None)
+    motor_control.track_position = False
+    with (
+        patch("backend.controller.serial.Serial", _FakeSerial),
+        patch("backend.controller.MotorControl", return_value=motor_control),
+        patch("backend.controller.time.sleep"),
+    ):
+        arm = SlaveArm("/dev/ttyACM0")
+        arm.setup()
+        with pytest.raises(RuntimeError, match="回零"):
+            arm.safe_shutdown()
+        assert arm.torque_enabled
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +283,31 @@ def test_master_probe_readonly_and_power_loss_detection():
             master.get_fashionstar_joint_states()
 
 
+@pytest.mark.parametrize("working_baud,forced_baud", [(1_000_000, None), (115_200, None), (115_200, 115_200)])
+def test_master_connects_at_detected_baudrate(tmp_path: Path, monkeypatch, working_baud: int, forced_baud: int | None):
+    if forced_baud is None:
+        monkeypatch.delenv("MASTER_BAUDRATE", raising=False)
+    else:
+        monkeypatch.setenv("MASTER_BAUDRATE", str(forced_baud))
+    cfg = Config.from_env()
+    cfg.mock = False
+    ctrl = Controller(cfg, ActionLibrary(tmp_path))
+    ports = [
+        SimpleNamespace(device="/dev/ttyUSB0", vid=0x1A86, pid=0x7523, manufacturer="QinHeng", product="CH340"),
+    ]
+    with (
+        patch("backend.controller.detect_slave_port", return_value=None),
+        patch("backend.controller.serial.tools.list_ports.comports", return_value=ports),
+        patch("backend.controller.probe_master_port", side_effect=lambda port, baud=115_200: baud == working_baud) as probe,
+        patch("backend.controller.PiPER_MateAgilex", return_value=MockMaster()) as connect,
+    ):
+        ctrl.probe_hardware_once()
+        assert ctrl.master is not None
+        assert connect.call_args.kwargs["fashionstar_baud"] == working_baud
+        if forced_baud is not None:
+            assert probe.call_count == 1
+
+
 def test_port_detection_dual_ch340_cooldown_and_ch343_slave():
     fake_ch340s = [
         SimpleNamespace(device="/dev/ttyUSB0", vid=0x1A86, pid=0x7523, manufacturer="QinHeng", product="CH340"),
@@ -238,13 +318,13 @@ def test_port_detection_dual_ch340_cooldown_and_ch343_slave():
 
     with (
         patch("backend.controller.serial.tools.list_ports.comports", return_value=fake_ch340s),
-        patch("backend.controller.probe_master_port", side_effect=lambda d: (probed.append(d), d == "/dev/ttyUSB1")[1]),
+        patch("backend.controller.probe_master_port", side_effect=lambda port, baud: (probed.append(port), port == "/dev/ttyUSB1")[1]),
     ):
-        assert detect_master_port(probe=True, failed_cooldowns=cooldowns) == "/dev/ttyUSB1"
-        assert probed == ["/dev/ttyUSB0", "/dev/ttyUSB1"]
+        assert detect_master_port(probe=True, failed_cooldowns=cooldowns) == ("/dev/ttyUSB1", 1_000_000)
+        assert probed == ["/dev/ttyUSB0", "/dev/ttyUSB0", "/dev/ttyUSB1"]
         probed.clear()
         # Failed /dev/ttyUSB0 is skipped while on cooldown
-        assert detect_master_port(probe=True, failed_cooldowns=cooldowns) == "/dev/ttyUSB1"
+        assert detect_master_port(probe=True, failed_cooldowns=cooldowns) == ("/dev/ttyUSB1", 1_000_000)
         assert probed == ["/dev/ttyUSB1"]
 
     for dev, vid, pid, mfr, prod in [

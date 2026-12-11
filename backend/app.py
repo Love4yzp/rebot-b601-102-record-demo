@@ -227,7 +227,10 @@ def build_app(cfg: Config | None = None) -> FastAPI:
 
     @app.post("/api/hardware/release", response_model=StateSnapshot)
     async def hardware_release():
-        snap = await run_in_threadpool(controller.release_hardware)
+        try:
+            snap = await run_in_threadpool(controller.release_hardware)
+        except ControllerError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return StateSnapshot(**snap)
 
     @app.post("/api/hardware/claim", response_model=StateSnapshot)

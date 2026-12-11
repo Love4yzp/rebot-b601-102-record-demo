@@ -64,7 +64,8 @@ stateDiagram-v2
 
 ### 首帧安全与收工卸力
 - **杜绝首帧瞬移**：从臂上线初始化后立即 `refresh_motor_status` 读取 7 轴真实角度 `state_q` 写入 `last_output_joint_states`，保证首次点播动作必走 `transition` 平滑起步。
-- **一键回零失能**：提供 `POST /api/arm/home-disable`，慢速回到全 0° 后逐轴 `disable()`，留在 `standby`（`slave_torque_enabled=false`）；下次点播或开遥操时自动重新使能并刷新 `state_q`。
+- **一键回零失能**：提供 `POST /api/arm/home-disable`，慢速回到全 0° 后读取各轴实际位置，确认在回零容差内才逐轴 `disable()`，留在 `standby`（`slave_torque_enabled=false`）。未确认到位时保持使能并进入 `paused`；下次点播或开遥操时自动重新使能并刷新 `state_q`。
+- **急停锁定**：普通播放、遥操、录制、回零及硬件让权命令必须等待主动解除锁定。显式电机复位仍按原复位流程执行。
 
 ---
 
@@ -79,10 +80,11 @@ stateDiagram-v2
 2. **主臂探测（CH340 / FashionStar，防双 CH340 撞口）**：
    - 优先使用环境变量 `MASTER_PORT`（支持 `/dev/rebot-master`、`/dev/serial/by-path/...`）。
    - 自动枚举所有 `1a86:7523` 候选串口，排除从臂已占设备后，逐个做**只读舵机握手查询**（读 `id=0` 角度，超时 150ms，不解锁、不写参数）。第一个返回有效角度帧的串口才认作主臂。
+   - 默认依次探测 1 Mbps 和 115200 波特率，连接时沿用探测成功的波特率。指定 `MASTER_BAUDRATE` 时只探测指定值。
 3. **热插拔分级容错**：
    - 主臂热插：1.5s 内上线点亮遥操/录制按钮，不干扰正在执行的动作。
    - 主臂热拔：`standby`/`playback` 中零中断；`follow`/`record`/`return_to_follow` 中立刻停住并安全退回 `standby`。
-   - 从臂热拔：切 `offline` 并清空运行任务；重新插回上电后自动回到 `standby`（不自动恢复被打断的运动）。
+   - 从臂热拔或后台检测到电机反馈丢失：切 `offline` 并清空运行任务；重新插回上电后自动回到 `standby`（不自动恢复被打断的运动）。急停锁定不因断开重连解除。
 4. **可选的「上电自动巡展模式」**：
    - 持久化于 `recordings/settings.json`（可被 `REBOT_AUTO_PLAY_ACTION` 环境变量覆盖，默认关闭）。
    - 仅在服务冷启动后**首次** `offline → standby` 时倒计时（默认 3 秒，可取消）并自动进入 `loop` 播放；急停解除、中途掉线重连或从 `released` 收回时绝不触发。
