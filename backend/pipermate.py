@@ -41,11 +41,12 @@ JOINT_RAD_LIMITS: dict[str, tuple[float, float]] = {
 # Gripper amplification ratio from leader servo to follower DM4310 gripper
 GRIPPER_RATIO = 6.0
 
-# Leader raw servo ranges (before direction flip) for multi-turn unwrapping
+# Leader raw servo ranges (before direction flip) for multi-turn unwrapping.
+# Small 1° margin on 0-bounded joints avoids false unwrap on zero-point jitter.
 LEADER_RAW_RANGES: dict[int, tuple[float, float]] = {
     0: (-145.0, 145.0),
-    1: (0.0, 170.0),
-    2: (-200.0, 0.0),
+    1: (-1.0, 170.0),
+    2: (-200.0, 1.0),
     3: (-80.0, 90.0),
     4: (-90.0, 90.0),
     5: (-90.0, 90.0),

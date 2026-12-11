@@ -52,6 +52,7 @@ class _FakeMotorControl:
         self.in_flight = 0
         self.max_concurrent = 0
         self.sent_positions: list[tuple] = []
+        self.refresh_calls = 0
         self.positions = {sid: -0.1 * sid for sid in range(1, 8)}
         self.track_position = True
 
@@ -82,6 +83,7 @@ class _FakeMotorControl:
 
     def refresh_motor_status(self, m):
         self._enter()
+        self.refresh_calls += 1
         if m.SlaveID in self.respond_ids:
             m.state_q = self.positions[m.SlaveID]
         self._exit()
@@ -94,6 +96,8 @@ class _FakeMotorControl:
         self.sent_positions.append((m.SlaveID, pos, vel))
         if self.track_position:
             self.positions[m.SlaveID] = pos
+        if m.SlaveID in self.respond_ids:
+            m.state_q = self.positions[m.SlaveID]
         self._exit()
 
     def control_pos_force(self, m, pos, vel, force):
@@ -101,6 +105,8 @@ class _FakeMotorControl:
         self.sent_positions.append((m.SlaveID, pos, vel, force))
         if self.track_position:
             self.positions[m.SlaveID] = pos
+        if m.SlaveID in self.respond_ids:
+            m.state_q = self.positions[m.SlaveID]
         self._exit()
 
 
@@ -212,6 +218,51 @@ def test_shutdown_keeps_torque_if_home_not_confirmed():
         with pytest.raises(RuntimeError, match="回零"):
             arm.safe_shutdown()
         assert arm.torque_enabled
+
+
+def test_active_motion_health_check_skips_blocking_refresh_and_detects_timeout():
+    motor_control = _FakeMotorControl(None)
+    pose = dict.fromkeys(ALL_JOINTS, 0.0)
+    with (
+        patch("backend.controller.serial.Serial", _FakeSerial),
+        patch("backend.controller.MotorControl", return_value=motor_control),
+        patch("backend.controller.time.sleep"),
+    ):
+        arm = SlaveArm("/dev/ttyACM0", gripper_force=600)
+        arm.setup()
+        motor_control.refresh_calls = 0
+
+        # Active control streaming: health check must NOT call refresh_motor_status (zero stutter)
+        arm.send_joint_states(pose)
+        arm.check_health(active_window_s=0.5, feedback_timeout_s=1.0)
+        assert motor_control.refresh_calls == 0
+        # Configured gripper force propagates to motor 7
+        assert motor_control.sent_positions[-1] == (7, 0.0, 2000, 600)
+
+        # Motor 3 stops replying mid-motion → caught once feedback timeout elapses
+        motor_control.respond_ids.remove(3)
+        arm._last_feedback_ts[2] -= 2.0
+        arm.send_joint_states(pose)
+        with pytest.raises(RuntimeError, match="joint3"):
+            arm.check_health(active_window_s=0.5, feedback_timeout_s=1.0)
+
+
+@pytest.mark.parametrize("gripper_state", ["missing", "offset"])
+def test_disable_at_home_ignores_missing_or_offset_gripper(gripper_state: str):
+    respond = set(range(1, 7)) if gripper_state == "missing" else set(range(1, 8))
+    motor_control = _FakeMotorControl(None, respond_ids=respond)
+    for sid in range(1, 7):
+        motor_control.positions[sid] = 0.02
+    motor_control.positions[7] = -0.15  # mechanical closed-stop offset
+    with (
+        patch("backend.controller.serial.Serial", _FakeSerial),
+        patch("backend.controller.MotorControl", return_value=motor_control),
+        patch("backend.controller.time.sleep"),
+    ):
+        arm = SlaveArm("/dev/ttyACM0")
+        arm.setup()
+        arm.disable_at_home()
+        assert arm.torque_enabled is False
 
 
 # ---------------------------------------------------------------------------
