@@ -77,6 +77,7 @@ class Config:
 
     # --- web ---
     ws_push_hz: int
+    master_baudrate: int | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -112,4 +113,5 @@ class Config:
             auto_play_action=os.environ.get("REBOT_AUTO_PLAY_ACTION") or None,
             auto_play_delay_s=_env_float("REBOT_AUTO_PLAY_DELAY", 3.0),
             ws_push_hz=_env_int("REBOT_WS_PUSH_HZ", 10),
+            master_baudrate=_env_int("MASTER_BAUDRATE", 0) or None,
         )

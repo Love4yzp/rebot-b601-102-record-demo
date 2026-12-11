@@ -47,6 +47,16 @@ log = logging.getLogger(__name__)
 
 ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 ALL_JOINTS = (*ARM_JOINTS, "gripper")
+HOME_POSITION_TOLERANCE_RAD = 0.05
+
+
+def _require_home_pose(measured: dict[str, float]) -> None:
+    if any(
+        not math.isfinite(measured.get(joint, math.nan))
+        or abs(measured[joint]) > HOME_POSITION_TOLERANCE_RAD
+        for joint in ALL_JOINTS
+    ):
+        raise RuntimeError("未确认从臂回零到位，保持使能")
 
 # Cooldown before re-probing a CH340 port that did not answer as a FashionStar leader
 _MASTER_PROBE_COOLDOWN_S = 15.0
@@ -92,12 +102,20 @@ def detect_master_port(
     exclude_port: Optional[str] = None,
     probe: bool = True,
     failed_cooldowns: Optional[dict[str, float]] = None,
-) -> Optional[str]:
+    baudrate: Optional[int] = None,
+) -> Optional[tuple[str, int]]:
     """Find the reBot Arm 102 leader port (CH340), disambiguating multiple CH340s
     via read-only FashionStar servo probing with failure backoff.
     """
     exclude_real = _realpath_or_raw(exclude_port)
     now = time.monotonic()
+    baudrates = (baudrate,) if baudrate else (1_000_000, 115_200)
+
+    def _detect_baud(dev: str) -> Optional[int]:
+        for candidate_baud in baudrates:
+            if not probe or probe_master_port(dev, candidate_baud):
+                return candidate_baud
+        return None
 
     def _on_cooldown(dev: str) -> bool:
         if failed_cooldowns is None:
@@ -111,14 +129,13 @@ def detect_master_port(
 
     if preferred_master and os.path.exists(preferred_master):
         if _realpath_or_raw(preferred_master) != exclude_real:
-            if not probe:
-                return preferred_master
             if _on_cooldown(preferred_master):
                 return None
-            if probe_master_port(preferred_master):
+            matched_baud = _detect_baud(preferred_master)
+            if matched_baud is not None:
                 if failed_cooldowns is not None:
                     failed_cooldowns.pop(preferred_master, None)
-                return preferred_master
+                return preferred_master, matched_baud
             _mark_failed(preferred_master)
             return None
 
@@ -139,16 +156,14 @@ def detect_master_port(
     if not candidates:
         return None
 
-    if not probe:
-        return candidates[0]
-
     for dev in candidates:
         if _on_cooldown(dev):
             continue
-        if probe_master_port(dev):
+        matched_baud = _detect_baud(dev)
+        if matched_baud is not None:
             if failed_cooldowns is not None:
                 failed_cooldowns.pop(dev, None)
-            return dev
+            return dev, matched_baud
         _mark_failed(dev)
     return None
 
@@ -278,6 +293,14 @@ class SlaveArm:
                 return {}
             return self._refresh_and_verify_locked(require_arm_joints=require_arm_joints)
 
+    def disable_at_home(self) -> None:
+        with self._io_lock:
+            if self._closed:
+                raise RuntimeError("从臂已断开，无法确认回零")
+            self._refresh_and_verify_locked(require_arm_joints=True)
+            _require_home_pose({joint: motor.state_q for joint, motor in zip(ALL_JOINTS, self.motors)})
+            self.disable_all()
+
     def send_joint_states(self, js: dict[str, float]) -> None:
         with self._io_lock:
             if self._closed or not self.motor_control or len(self.motors) < 7:
@@ -380,9 +403,10 @@ class SlaveArm:
 
                 if settle_s > 0:
                     time.sleep(settle_s)
-                self.disable_all()
+                self.disable_at_home()
             except Exception as e:  # noqa: BLE001
                 log.warning("[%s] safe_shutdown error: %s", self.name, e)
+                raise
 
     def close(self) -> None:
         with self._io_lock:
@@ -452,6 +476,11 @@ class MockSlave:
         with self._io_lock:
             return dict(self._pose)
 
+    def disable_at_home(self) -> None:
+        with self._io_lock:
+            _require_home_pose(self.refresh_and_get_measured_joint_states(require_arm_joints=True))
+            self.disable_all()
+
     def send_joint_states(self, js: dict[str, float]) -> None:
         with self._io_lock:
             for k in ALL_JOINTS:
@@ -500,7 +529,7 @@ class Controller:
         # ---- runtime state (all guarded by self.lock) ----
         self.lock = threading.RLock()
         # Serializes hardware discovery, release, and claim to prevent double-open races
-        self._probe_lock = threading.Lock()
+        self._probe_lock = threading.RLock()
         self.running = True
         self.mode: ControllerMode = "offline"
         self.safety_enabled: bool = cfg.safety_default_enabled
@@ -634,6 +663,7 @@ class Controller:
                 want_mock_master = self._mock_want_master
                 cur_slave_port = self.slave_port
                 cur_master_port = self.master_port
+                slaves = list(self.slaves)
 
             if is_mock:
                 self._sync_mock_hardware(want_mock_slave, want_mock_master)
@@ -643,6 +673,15 @@ class Controller:
             if cur_slave_port and not os.path.exists(cur_slave_port):
                 self._handle_slave_disconnect(f"设备已移除 ({cur_slave_port})")
                 cur_slave_port = None
+            elif cur_slave_port:
+                for slave in slaves:
+                    try:
+                        measured = slave.refresh_and_get_measured_joint_states(require_arm_joints=True)
+                        if not all(joint in measured for joint in ARM_JOINTS):
+                            raise RuntimeError("从臂电机反馈不完整")
+                    except Exception as e:  # noqa: BLE001
+                        self._handle_slave_disconnect(str(e))
+                        return
             if cur_master_port and not os.path.exists(cur_master_port):
                 self._handle_master_disconnect(f"设备已移除 ({cur_master_port})")
                 cur_master_port = None
@@ -677,17 +716,20 @@ class Controller:
 
             # 2. Probe & attach master arm independently (never blocks playback)
             if need_master:
-                port = detect_master_port(
+                detected = detect_master_port(
                     preferred_master=self.cfg.master_port,
                     exclude_port=cur_slave_port,
                     probe=True,
                     failed_cooldowns=self._failed_master_probes,
+                    baudrate=self.cfg.master_baudrate,
                 )
-                if port:
+                if detected:
+                    port, baudrate = detected
                     try:
                         master = PiPER_MateAgilex(
                             fashionstar_port=port,
                             gripper_exist=self.cfg.gripper_exist,
+                            fashionstar_baud=baudrate,
                         )
                     except Exception as e:  # noqa: BLE001
                         log.warning("Master setup failed on %s: %s", port, e)
@@ -799,7 +841,7 @@ class Controller:
             self._cancel_autoplay_locked()
             self._boot_autoplay_consumed = True
             self._stop_active_locked()
-            if self.mode != "released":
+            if self.mode not in ("released", "paused"):
                 self.mode = "offline"
             self.last_error = f"从臂已断开（{reason}）"
             log.warning("Slave disconnected: %s → mode=%s", reason, self.mode)
@@ -819,6 +861,7 @@ class Controller:
                 master = self.master
                 slaves = list(self.slaves)
                 last_out = deepcopy(self.last_output_joint_states)
+                paused = self.mode == "paused"
                 self.master = None
                 self.master_port = None
                 self.slaves = []
@@ -830,7 +873,8 @@ class Controller:
                     log.warning("Master close failed: %s", e)
             for s in slaves:
                 try:
-                    s.safe_shutdown(from_js=last_out)
+                    if not paused:
+                        s.safe_shutdown(from_js=last_out)
                 except Exception as e:  # noqa: BLE001
                     log.warning("[%s] safe_shutdown failed: %s", s.name, e)
                 try:
@@ -1074,13 +1118,15 @@ class Controller:
     # ------------------------------------------------------------------
     # Public commands (called by REST handlers)
     # ------------------------------------------------------------------
-    def _reject_if_recovering_locked(self) -> None:
+    def _reject_if_motion_locked(self) -> None:
         if self._recovering:
             raise ControllerError("正在复位中，请等待完成或按急停中止")
+        if self.mode == "paused":
+            raise ControllerError("急停已锁定，请先解除锁定")
 
     def enter_standby(self) -> None:
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             self._cancel_autoplay_locked()
             if self.mode == "released":
                 raise ControllerError("硬件已让出，请先点击「收回硬件」")
@@ -1090,7 +1136,7 @@ class Controller:
 
     def enter_follow(self) -> None:
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             self._cancel_autoplay_locked()
             if self.mode == "released":
                 raise ControllerError("硬件已让出，请先收回硬件")
@@ -1103,7 +1149,7 @@ class Controller:
 
         from_js = self._ensure_slave_torque()
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             if not self.slaves or self.master is None or self.mode == "released":
                 raise ControllerError("硬件状态已变化，请重试")
             self._stop_active_locked()
@@ -1122,7 +1168,7 @@ class Controller:
 
     def start_record(self, name: Optional[str] = None) -> None:
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             self._cancel_autoplay_locked()
             if self.mode == "released":
                 raise ControllerError("硬件已让出，请先收回硬件")
@@ -1138,7 +1184,7 @@ class Controller:
 
         from_js = self._ensure_slave_torque()
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             if not self.slaves or self.master is None or self.mode == "released":
                 raise ControllerError("硬件状态已变化，请重试")
             self._stop_active_locked()
@@ -1194,7 +1240,7 @@ class Controller:
             actions.append(action)
 
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             self._cancel_autoplay_locked()
             if self.mode == "released":
                 raise ControllerError("硬件已让出，请先收回硬件")
@@ -1204,7 +1250,7 @@ class Controller:
 
         from_js = self._ensure_slave_torque()
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             if not self.slaves or self.mode == "released":
                 raise ControllerError("从臂状态已变化，无法执行动作")
             self._stop_active_locked()
@@ -1237,7 +1283,7 @@ class Controller:
     def home_and_disable(self) -> None:
         """Slowly move slave to zero pose, settle, then disable torque and stay in standby."""
         with self.lock:
-            self._reject_if_recovering_locked()
+            self._reject_if_motion_locked()
             self._cancel_autoplay_locked()
             if self.mode == "released":
                 raise ControllerError("硬件已让出")
@@ -1308,7 +1354,7 @@ class Controller:
         """Safely home/disable slave, close all serial ports, and pause auto-online."""
         with self._probe_lock:
             with self.lock:
-                self._reject_if_recovering_locked()
+                self._reject_if_motion_locked()
                 self._cancel_autoplay_locked()
                 self._boot_autoplay_consumed = True
                 self._stop_active_locked()
@@ -1316,11 +1362,22 @@ class Controller:
                 master = self.master
                 slaves = list(self.slaves)
                 last_out = deepcopy(self.last_output_joint_states)
+                self.last_error = None
+
+            try:
+                for slave in slaves:
+                    slave.safe_shutdown(from_js=last_out)
+            except Exception as e:  # noqa: BLE001
+                with self.lock:
+                    self.mode = "paused"
+                    self.last_error = f"硬件让权失败: {e}"
+                raise ControllerError(self.last_error) from e
+
+            with self.lock:
                 self.master = None
                 self.master_port = None
                 self.slaves = []
                 self.slave_port = None
-                self.last_error = None
 
             if master is not None:
                 try:
@@ -1328,10 +1385,6 @@ class Controller:
                 except Exception as e:  # noqa: BLE001
                     log.warning("Release master close failed: %s", e)
             for s in slaves:
-                try:
-                    s.safe_shutdown(from_js=last_out)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("[%s] release safe_shutdown failed: %s", s.name, e)
                 try:
                     s.close()
                 except Exception as e:  # noqa: BLE001
@@ -1342,15 +1395,15 @@ class Controller:
 
     def claim_hardware(self) -> dict:
         """Reclaim hardware ownership and run a single serialized probe."""
-        with self.lock:
-            if self.mode != "released":
-                return self.snapshot()
-            self._boot_autoplay_consumed = True
-            self._failed_master_probes.clear()
-            self.mode = "offline"
-            self.last_error = None
-        # Single serialized probe (never races with hardware-supervisor)
-        self.probe_hardware_once()
+        with self._probe_lock:
+            with self.lock:
+                if self.mode != "released":
+                    return self.snapshot()
+                self._boot_autoplay_consumed = True
+                self._failed_master_probes.clear()
+                self.mode = "offline"
+                self.last_error = None
+            self.probe_hardware_once()
         return self.snapshot()
 
     def set_mock_hardware(self, slave: Optional[bool] = None, master: Optional[bool] = None) -> dict:
@@ -1651,9 +1704,11 @@ class Controller:
                 if time.monotonic() < self._home_settle_until:
                     return deepcopy(to_js), False
                 disable_after = self._transition_disable_on_finish
+                if disable_after:
+                    return None, True
                 self._stop_active_locked()
                 self.mode = "standby"
-                return None, disable_after
+                return None, False
 
             if alpha >= 1.0:
                 if kind == "to_action":
@@ -1682,6 +1737,22 @@ class Controller:
                     return deepcopy(to_js), False
 
             return self._blend(from_js, to_js, alpha), False
+
+    def _finish_home_and_disable(self) -> None:
+        with self.lock:
+            if self.mode != "transition" or self.transition_kind != "to_home":
+                return
+            try:
+                for slave in self.slaves:
+                    slave.disable_at_home()
+            except Exception as e:  # noqa: BLE001
+                self.last_error = f"回零失能失败: {e}"
+                self._stop_active_locked()
+                self.mode = "paused"
+                return
+            self._stop_active_locked()
+            self.mode = "standby"
+            log.info("Home measured; slave torque disabled")
 
     def _update_playback(self) -> Optional[dict[str, float]]:
         with self.lock:
@@ -1867,9 +1938,7 @@ class Controller:
                             if sent is not None:
                                 self.frame_count += 1
                         if should_disable:
-                            for s in list(self.slaves):
-                                s.disable_all()
-                            log.info("Home settled; slave torque disabled")
+                            self._finish_home_and_disable()
                     elif mode == "playback":
                         js = self._update_playback()
                         if js:
