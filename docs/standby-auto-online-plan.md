@@ -135,6 +135,17 @@ stateDiagram-v2
 ## 6. 实施阶段与验收标准
 
 - [x] **Phase 1 — 驱动与数据工具**：修复 `backend/pipermate.py`，完成 `scripts/import_lerobot_recordings.py` 并在 Mock 模式下校验导入动作的关节范围与连续性。
-- [x] **Phase 2 — 后端状态机与自动上线**：重构 `backend/models.py`、`backend/config.py`、`backend/controller.py`、`backend/app.py`、`backend/storage.py`，扩展 `REBOT_MOCK` 支持独立开关主/从模拟，补齐核心状态机单测。
+- [x] **Phase 2 — 后端状态机与自动上线**：重构 `backend/models.py`、`backend/config.py`、`backend/controller.py`、`backend/app.py`、`backend/storage.py`，扩展 `REBOT_MOCK` 支持独立开关主/从模拟，补齐核心状态机与驱动安全单测。
 - [x] **Phase 3 — 前端交互升级**：更新 `types.ts`、`modeStyle.ts`、`api.ts`、`StatusBanner.tsx`、`StageMain.tsx`、`StatusFoot.tsx` 及样式，支持无主臂操作、双臂状态灯、多动作串联与开机自播配置。
-- [ ] **Phase 4 — 部署与实机验收**：更新 `deploy/docker-compose.yml`（默认端口可配置，支持 `:5000`），在真机上完成 6 项验收（仅从臂直跳、双 CH340 准确识别、遥操平滑切入、热拔主臂不断跳舞、一键回零失能、10 秒回滚演练）。
+- [ ] **Phase 4 — 部署与实机验收**：在目标主机（如 `mcv-j40`）完成真机灰度验收（仅从臂直跳、双 CH340 准确识别、遥操平滑切入、热拔主臂不断跳舞、一键回零失能、10 秒回滚演练）。
+
+---
+
+## 7. 后续演进预留（纳入路线图，暂不实施）
+
+当未来需要将机械臂接入展台总控或语音交互时，基于本版本已就绪的标准接口按以下两条路线演进，**保持本仓库核心不被私有 Demo 耦合**：
+
+1. **路线 A — 语音 / 展台总控触发动作库（推荐优先）**：
+   - 由外部语音助手（如 Reachy Mini `Online-Voice-Assistant`）或展台总控直接调用本服务 REST API（`POST /api/actions/play`、`POST /api/actions/stop`、`POST /api/arm/home-disable`）触发预录动作表演，无需深度相机与手眼标定，不争抢串口。
+2. **路线 B — 切换视觉闭环语音抓取（`voice_rebot_arm`）**：
+   - 外部调度器先调用 `POST /api/hardware/release`（本服务自适应慢速回零失能、关闭串口并释放可选 `REBOT_MODE_LOCK_PATH` 文件锁），再拉起 `voice_rebot_arm` 容器执行腕部 RGB-D 相机 + YOLOE 开放词表抓取；结束后停止外部容器并调用 `POST /api/hardware/claim` 无缝收回控制权。
